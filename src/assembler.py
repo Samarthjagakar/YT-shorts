@@ -1,0 +1,257 @@
+"""FFmpeg assembly, ASS karaoke captions, and procedural transition SFX."""
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import wave
+from collections.abc import Callable
+from dataclasses import replace
+from itertools import groupby
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from .runtime import FPS, atomic_mp4, ffmpeg_path, probe_media, scene_frames
+from .scriptwriter import VideoScript
+from .typography import fit_text_to_box
+from .voiceover import WordTiming
+
+FINAL_LOUDNESS = "loudnorm=I=-14:TP=-1.5:LRA=7"
+BED_LOUDNESS = "loudnorm=I=-28:TP=-9:LRA=7"
+# Use the high-precision SWR engine included in the bundled Windows FFmpeg.
+RESAMPLE_48K = "aresample=48000:resampler=swr:filter_size=64:tsf=dblp:async=1"
+
+
+def _ass_time(seconds: float) -> str:
+    centis = max(0, round(seconds * 100))
+    hours, centis = divmod(centis, 360_000)
+    minutes, centis = divmod(centis, 6_000)
+    whole, centis = divmod(centis, 100)
+    return f"{hours}:{minutes:02d}:{whole:02d}.{centis:02d}"
+
+
+def _caption_chunks(words: list[WordTiming], width: int):
+    chunk = []
+    for word in words:
+        tokens = word.text.upper().translate(str.maketrans("\\{}", "＼｛｝")).split()
+        for offset in range(0, len(tokens), 3):
+            end = min(offset + 3, len(tokens))
+            segment = replace(word, text=" ".join(tokens[offset:end]),
+                              start=word.start + (word.end - word.start) * offset / len(tokens),
+                              end=word.start + (word.end - word.start) * end / len(tokens))
+            proposed = " ".join(item.text for item in [*chunk, segment])
+            if chunk and (len(proposed.split()) > 3
+                          or fit_text_to_box(proposed, width, 96, 76, 1).size < 64):
+                yield chunk
+                chunk = []
+            chunk.append(segment)
+    if chunk:
+        yield chunk
+
+
+def _round_pill(width: int, height: int) -> str:
+    radius = min(height // 2, width // 2)
+    c = round(radius * .55)
+    w, h, r = width, height, radius
+    return (f"m {r} 0 l {w-r} 0 b {w-r+c} 0 {w} {r-c} {w} {r} "
+            f"l {w} {h-r} b {w} {h-r+c} {w-r+c} {h} {w-r} {h} "
+            f"l {r} {h} b {r-c} {h} 0 {h-r+c} 0 {h-r} "
+            f"l 0 {r} b 0 {r-c} {r-c} 0 {r} 0")
+
+
+def write_karaoke_ass(words: list[WordTiming], path: Path, mode: str) -> None:
+    width, height = ((1080, 1920) if mode == "shorts" else (1920, 1080))
+    left, right = round(width * .06), round(width * (.85 if mode == "shorts" else .94))
+    center_x, center_y = (left + right) // 2, round(height * .68)
+    text_width = min(740, right - left - 92)
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {width}
+PlayResY: {height}
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Caption,Arial,76,&H00FFFFFF,&H0000D7FF,&H00101420,&HA0000000,-1,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    events = []
+    for _, scene_words in groupby(words, key=lambda word: word.scene_index):
+        chunks = list(_caption_chunks(list(scene_words), text_width))
+        for group_index, group in enumerate(chunks):
+            plain = " ".join(word.text for word in group)
+            layout = fit_text_to_box(plain, text_width, 96, 76, 1)
+            pill_w, pill_h = layout.width + 76, max(94, layout.height + 40)
+            pill = (fr"{{\an7\pos({center_x-pill_w//2},{center_y-pill_h//2})\bord0\shad0"
+                    fr"\1c&H18100D&\1a&H19&\p1}}{_round_pill(pill_w, pill_h)}")
+            group_end = group[-1].end
+            if group_index + 1 < len(chunks):
+                group_end = min(group_end, chunks[group_index + 1][0].start)
+            if _ass_time(group_end) > _ass_time(group[0].start):
+                events.append(f"Dialogue: 0,{_ass_time(group[0].start)},{_ass_time(group_end)},Caption,,0,0,0,,{pill}")
+            for i, word in enumerate(group):
+                tokens = [r"{\c&H00D7FF&}" + part.text + r"{\c&HFFFFFF&}" if i == j else part.text
+                          for j, part in enumerate(group)]
+                end = min(group_end, group[i + 1].start) if i + 1 < len(group) else group_end
+                if _ass_time(end) > _ass_time(word.start):
+                    line = fr"{{\an5\pos({center_x},{center_y})\fs{layout.size}}}" + " ".join(tokens)
+                    events.append(f"Dialogue: 1,{_ass_time(word.start)},{_ass_time(end)},Caption,,0,0,0,,{line}")
+    path.write_text(header + "\n".join(events) + "\n", encoding="utf-8-sig")
+
+
+def synthesize_sfx(script: VideoScript, path: Path) -> None:
+    rate = 48_000
+    frames = sum(scene_frames(scene.duration_seconds) for scene in script.scenes)
+    audio = np.zeros(frames * (rate // FPS), dtype=np.float32)
+    rng, cursor = np.random.default_rng(8241), 0
+    for scene in script.scenes:
+        start = cursor * (rate // FPS)
+        cursor += scene_frames(scene.duration_seconds)
+        if scene.sfx == "none":
+            continue
+        length = .34 if scene.sfx == "whoosh" else .15
+        count = round(length * rate)
+        t = np.arange(count, dtype=np.float32) / rate
+        envelope = np.sin(np.linspace(0, math.pi, count, dtype=np.float32)) ** 2
+        if scene.sfx == "whoosh":
+            signal = np.convolve(rng.standard_normal(count).astype(np.float32) * envelope,
+                                 np.ones(12, dtype=np.float32) / 12, mode="same")
+        elif scene.sfx == "pop":
+            signal = np.sin(2 * math.pi * (240 + 900 * t) * t) * np.exp(-24 * t)
+        end = min(start + count, len(audio))
+        audio[start:end] += .12 * signal[:end - start]
+    with wave.open(str(path), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(rate)
+        output.writeframes(np.int16(np.clip(audio, -1, 1) * 32767).tobytes())
+
+
+def _loudness_stats(inputs: list[Path], graph: str) -> dict:
+    cmd = [ffmpeg_path(), "-hide_banner", "-nostats"]
+    for source in inputs:
+        cmd.extend(("-i", str(source.resolve())))
+    measure = subprocess.run([*cmd, "-filter_complex", graph, "-map", "[a]", "-f", "null", "-"],
+                             check=True, capture_output=True, text=True)
+    return json.loads(measure.stderr[measure.stderr.rfind("{"):measure.stderr.rfind("}") + 1])
+
+
+def measure_loudness(path: Path, target: str = FINAL_LOUDNESS) -> tuple[float, float]:
+    stats = _loudness_stats([path], f"[0:a]{target}:print_format=json[a]")
+    return float(stats["input_i"]), float(stats["input_tp"])
+
+
+def _second_pass(target: str, stats: dict) -> str:
+    return (f"{target}:measured_I={stats['input_i']}:measured_TP={stats['input_tp']}"
+            f":measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}"
+            f":offset={stats['target_offset']}:linear=true")
+
+
+def _level_stem(source: Path, output: Path, target: str, prefilter: str = "") -> None:
+    prefilter += "aformat=channel_layouts=stereo,"
+    stats = _loudness_stats([source], f"[0:a]{prefilter}{target}:print_format=json[a]")
+    subprocess.run([ffmpeg_path(), "-y", "-v", "error", "-i", str(source),
+                    "-af", f"{prefilter}{_second_pass(target, stats)},{RESAMPLE_48K}",
+                    "-c:a", "pcm_s24le", str(output)], check=True)
+
+
+def synthesize_ambient(duration: float, path: Path) -> None:
+    """Produce a continuous warm synth bed, measured at −28 LUFS as a stereo stem."""
+    rate = 48_000
+    t = np.arange(round(duration * rate), dtype=np.float32) / rate
+    pulse = .70 + .30 * (.5 + .5 * np.sin(2 * np.pi * .72 * t)) ** 2
+    tone = (np.sin(2 * np.pi * 73.42 * t) + .40 * np.sin(2 * np.pi * 110 * t + .3)
+            + .28 * np.sin(2 * np.pi * 146.83 * t + .8) + .10 * np.sin(2 * np.pi * 220 * t))
+    fade = np.minimum(1, np.minimum(t / .12, (duration - t) / .35))
+    pcm = np.int16(np.clip(.1 * pulse * tone * fade, -1, 1) * 32767)
+    with TemporaryDirectory(prefix="ambient-", dir=path.parent) as tmp:
+        raw = Path(tmp) / "source.wav"
+        with wave.open(str(raw), "wb") as sample:
+            sample.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            sample.writeframes(pcm.tobytes())
+        _level_stem(raw, path, BED_LOUDNESS, "lowpass=f=210,")
+
+
+def _master_audio(narration: Path, sfx: Path, bed: Path, duration: float, path: Path) -> dict:
+    voice_filter = (f"{RESAMPLE_48K},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    f"atrim=end_sample={round(duration * 48_000)}")
+    voice_stats = _loudness_stats([narration], f"[0:a]{voice_filter},{FINAL_LOUDNESS}:print_format=json[a]")
+    voice_lufs = float(voice_stats["input_i"])
+    if not math.isfinite(voice_lufs):
+        raise RuntimeError("Narration is too quiet to master")
+    # Set the voice-to-bed balance with a constant gain, leaving dynamics to the final master.
+    mix = (f"[0:a]{voice_filter},volume={-14 - voice_lufs:.2f}dB[voice];"
+           "[1:a]volume=0.35[fx];[voice][fx][2:a]amix=inputs=3:duration=longest:normalize=0,"
+           f"atrim=end_sample={round(duration * 48_000)}")
+    inputs = [narration, sfx, bed]
+    stats = _loudness_stats(inputs, f"{mix},{FINAL_LOUDNESS}:print_format=json[a]")
+    # Measure the encoded AAC because codec reconstruction can raise the true peak.
+    input_options = [part for source in inputs for part in ("-i", str(source.resolve()))]
+    peak_limit = -1.65
+    for _ in range(3):
+        target = f"loudnorm=I=-14:TP={peak_limit:.2f}:LRA=7"
+        graph = f"{mix},{_second_pass(target, stats)},{RESAMPLE_48K}[a]"
+        subprocess.run([ffmpeg_path(), "-y", "-v", "error", *input_options, "-filter_complex", graph,
+                        "-map", "[a]", "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "192k",
+                        str(path)], check=True)
+        lufs, peak = measure_loudness(path)
+        if abs(lufs + 14) <= .5 and peak <= -1.5:
+            return stats
+        if peak <= -1.5:
+            break
+        peak_limit -= peak + 1.6
+    raise RuntimeError(f"AAC master outside loudness targets: {lufs} LUFS, {peak} dBTP")
+
+
+def assemble(script: VideoScript, clips: list[Path], narration: Path, words: list[WordTiming],
+             output: Path, mode: str = "shorts", *,
+             verify_output: Callable[[Path], None] | None = None,
+             keep_intermediates: bool = False) -> Path:
+    work = output.parent
+    work.mkdir(parents=True, exist_ok=True)
+    concat_list, joined = work / "clips.txt", work / "visuals_joined.mp4"
+    captions, sfx = work / "captions.ass", work / "procedural_sfx.wav"
+    lines = []
+    for clip, scene in zip(clips, script.scenes, strict=True):
+        escaped = clip.resolve().as_posix().replace("'", "'\\''")
+        lines.extend([f"file '{escaped}'", f"duration {scene_frames(scene.duration_seconds) / FPS:.6f}"])
+    concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_karaoke_ass(words, captions, mode)
+    synthesize_sfx(script, sfx)
+    with atomic_mp4(joined) as staging:
+        subprocess.run([ffmpeg_path(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                        "-i", str(concat_list), "-c", "copy", "-movflags", "+faststart",
+                        str(staging)], check=True)
+    duration = sum(scene_frames(scene.duration_seconds) for scene in script.scenes) / FPS
+    bed = work / "ambient_bed.wav"
+    synthesize_ambient(duration, bed)
+    with TemporaryDirectory(prefix="mix-", dir=work) as tmp:
+        master = Path(tmp) / "master.m4a"
+        stats = _master_audio(narration, sfx, bed, duration, master)
+        (work / "loudness_input.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        # Stage beside the final output so Windows inherits the run folder's ACL.
+        with atomic_mp4(output) as staging:
+            command = [ffmpeg_path(), "-y", "-loglevel", "error", "-i", str(joined.resolve()),
+                       "-i", str(master.resolve()), "-vf", "ass=captions.ass",
+                       "-map", "0:v", "-map", "1:a", "-t", f"{duration:.6f}",
+                       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.2",
+                       "-preset", "veryfast", "-crf", "18", "-r", str(FPS), "-fps_mode", "cfr",
+                       "-c:a", "copy",
+                       "-movflags", "+faststart", str(staging.resolve())]
+            subprocess.run(command, cwd=work, check=True)
+            if verify_output is not None:
+                verify_output(staging)
+            else:
+                media = probe_media(staging)
+                if ({stream["codec_type"] for stream in media["streams"]} != {"audio", "video"}
+                        or float(media["format"].get("duration", 0)) <= 0):
+                    raise RuntimeError("Final MP4 failed video/audio verification")
+    if not keep_intermediates:
+        owned_clips = {work / f"scene_{i:02d}.mp4" for i in range(len(script.scenes))}
+        for path in (*[clip for clip in clips if clip in owned_clips], joined, sfx, concat_list):
+            path.unlink(missing_ok=True)
+    return output

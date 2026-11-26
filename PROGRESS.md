@@ -1,0 +1,113 @@
+# Build Progress
+
+## Phase 1 — Scaffold & Scriptwriter
+
+- Status: complete (2026-11-25)
+- Added the dependency manifest, environment template, package scaffold, and strict dataclass JSON validation.
+- Added deterministic offline data-battle content and the Cloudflare Workers AI client.
+- Verification: valid fixture accepted, invalid visual type rejected, and the mock CLI completed.
+- Exact next step: implement neural voiceover and structured word timestamps.
+
+## Phase 2 — Neural Voiceover & Word Timestamps
+
+- Status: complete (2026-11-25)
+- Added Edge TTS streaming with `en-US-AndrewNeural` and exact `WordBoundary` capture.
+- Added deterministic offline mock audio plus scene-indexed structured timestamps.
+- Verification: the mock CLI produced narration and timestamps, and Phase 5 exercised live WordBoundary events.
+- Exact next step: implement 60 FPS safe-zone motion visuals.
+
+## Phase 3 — 60 FPS Programmatic Motion Visuals
+
+- Status: complete (2026-11-25)
+- Added direct RGB24-to-FFmpeg 60 FPS rendering with eased hook, bar-race, and KPI animations.
+- Shorts primary visuals respect the bottom 25% and right 15% UI safe zones.
+- Verification: ffprobe confirmed 1080×1920 H.264 video at 60 fps in the mock export.
+- Exact next step: assemble final video.
+
+## Phase 4 — Assembler & End-to-End Test
+
+- Status: complete (2026-11-25)
+- Added concat assembly, word-highlighted ASS captions, procedural whoosh/pop SFX, and H.264/AAC export.
+- Added CLI support for `--mode`, `--topic`, `--batch`, and `--mock`.
+- Verification: the offline mock CLI produced a 12.50-second 1080×1920, 60 fps H.264/AAC export at output/verification/output/20261125_173715_935317_nvidia-vs-apple_01/.
+- Exact next step: validate the live path and render the first upload week.
+
+## Phase 5 — Live Generation & Week 1 Upload Pack
+
+- Completed on 2026-11-25. All seven Week 1 live Shorts passed verification.
+- Live generation reads the repo-local environment, validates script structure and duration, repairs fenced JSON and dangling commas, and labels procedural fallback exports as offline drafts.
+- The Week 1 plan fixes chart values to dated references and uses Cloudflare to polish 10 narration lines per topic. Metadata includes source URLs and a review flag.
+- Edge TTS uses explicit WordBoundary events and retries with a faster read when expanded spoken numbers need more time. Narration, cuts, effects, and captions share a frame-aligned timeline. Two-pass FFmpeg loudnorm targets −14 LUFS and −1.5 dBTP before AAC encoding.
+- Mock verification passed. Topic #1 ran live through the requested Workers AI endpoint, which identified its serving model as @cf/meta/llama-3.1-8b-fast-v2. Andrew Neural returned 82 word boundaries.
+- The live Topic #1 command passed. After the editorial revision, frames at 0.175 s and 0.320 s highlighted “How” and “did” respectively. Comparing a sampled passage of the encoded mix against the narration measured 0 ms of audio delay.
+- The initial batch completed six topics. Day 5 exposed a line that outlasted its cut. The shorter line and adaptive TTS rate resolved it. Running "python main.py --batch 7" again rendered Day 5 and skipped the verified topics.
+- Every final file contains 1,920 H.264/yuv420p frames at 1080×1920 and 60 fps. ffprobe measured 32.00 seconds for both the video and AAC streams in each file, starting at 0.000 s. Final integrated loudness ranges from −14.08 to −13.99 LUFS. The highest measured true peak is −1.33 dBTP.
+- Running "python main.py --batch 7 --topics-file topics_week1.txt" skipped all seven topics. The aggregate [upload sheet](output/upload_sheet.csv) contains seven rows with linked companion metadata, ten tags per video, and suggested 7:30 p.m. IST slots from November 25 through December 1, 2026.
+- Next step is to review the seven descriptions, source links, and suggested slots in the upload sheet before uploading.
+
+## Phase 6 — Natural Narration, Safe Typography & Branded Visuals
+
+- Completed on 2026-11-26. The offline smoke test and forced live Topic #1 render passed.
+- Brian Multilingual uses +2% with Ava Multilingual as alternate. Every scene follows its measured speech plus a quarter-second breath, with frame rounding. Raw word timing is preserved.
+- Captions are measured in groups of up to three words and sit in a dark rounded pill at 68% of frame height. Headers use a maximum of two lines. Chart labels use complete names or recognizable short forms.
+- Added perspective dot-grid motion, spotlights, branded vector badges, rolling comparisons, sourced trend trails and delta badges. Cached PNG, WebP, JPG and JPEG icons in assets/icons/ can replace the vector mark by asset name.
+- The typography and motion audit passed on 210 sampled Week 1 frames. The mock export passed at 12.50 seconds with 750 H.264 frames at 1080×1920 and 60 fps. AAC audio measured −13.99 LUFS and the low-pass bed measured −28.00 LUFS.
+- The forced live command was `python main.py --mode shorts --topic "Nvidia vs Apple Market Cap Race 2016 to 2026" --force`. The [final MP4](output/20261126_100126_788018_nvidia-vs-apple-market-cap-race-2016-to-2026_01/nvidia-vs-apple-market-cap-race-2016-to-2026_shorts.mp4) has 2,205 H.264/yuv420p frames at 1080×1920 and 60 fps. The video and AAC streams both start at 0.000 s and run for 36.750 s.
+- Final audio measured −14.07 LUFS and −1.47 dBTP. The isolated bed measured −28.00 LUFS. All 101 live Edge boundaries match their original offsets at +2%, and a sampled original-voice-to-mix comparison measured 0 ms of delay. The median cut is 3.48 s, with cuts from 3.07 to 4.57 s and frame-rounded breaths from 0.251 to 0.265 s.
+- All rendered caption chunks contain up to three words. The widest sampled caption stayed within x=161–818 with its glyphs centered near y=1304 on the 1080×1920 canvas. Verified the cached icon override and the default vector fallback. The upload sheet has seven rows and selects the new Topic #1 export.
+- Next step is to review the new Topic #1 export for upload and use it as the reference for any subsequent Week 1 rerenders.
+
+## Phase 7 — Real Logos, Scene Variety & Storytelling
+
+- Completed on 2026-11-26. The offline smoke test and the forced live Topic #1 export passed.
+- The old renderer found only a placeholder in assets/icons/ and drew single-letter badges. The new resolver caches image assets in assets/logos/, preserves provider provenance, and gives dark marks a light backing. Manual icon overrides and offline wordmarks are supported.
+- Topic #1 alternates face-off, growth curve, race, spotlight, and finale designs. The curves use comparable dated snapshots. The top-edge progress bar, floating particles, and camera motion continue through the cuts.
+- The story uses a question, a reversal, and a payoff. Brian Multilingual keeps the +2% audio-first delivery and reads the authored pauses.
+- The offline smoke test passed with a 12.50-second 1080×1920, 60 fps H.264/AAC export. A 280-frame check covered the Week 1 scene plans and confirmed adjacent templates differ. All reviewed narration anchors passed the 8–12-word check.
+- The Wikimedia cache contains [nvidia.png](assets/logos/nvidia.png) at 844×622 and [apple.png](assets/logos/apple.png) at 500×615. The render manifest records both, and both marks are visible in the encoded preview. A cache-hit test reused the PNGs with network access disabled.
+- Topic #1 was rerendered with `python main.py --mode shorts --topic "Nvidia vs Apple Market Cap Race 2016 to 2026" --force`. The [five-template preview](output/verification/phase7/phase7-preview.png) shows the final layouts. The two growth scenes passed a 14-position check for separate curve-tip badges. The encoded progress bar was checked on the first and last frames.
+- The [final MP4](output/20261126_105649_625670_nvidia-vs-apple-market-cap-race-2016-to-2026_01/nvidia-vs-apple-market-cap-race-2016-to-2026_shorts.mp4) has 2,354 H.264/yuv420p frames at 1080×1920 and 60 fps. Video and AAC both start at zero and run for 39.23 s. Final audio measured −14.01 LUFS and −1.50 dBTP. The bed measured −28.00 LUFS.
+- Brian’s +2% recording preserved 98 Edge word boundaries. The three sampled reveal pauses measured 600–698 ms. The seven-row upload sheet selects this Topic #1 revision.
+- Next step is to review Topic #1’s finished preview and audio before applying this treatment to the Week 1 batch.
+
+## Phase 8 — Windows MP4 Compatibility
+
+- Completed on 2026-11-26. Probed all 130 existing MP4s and inspected their top-level box order. All 12 finished exports already had H.264 High Level 4.2, yuv420p at 60 fps, AAC-LC at 48 kHz, and moov ahead of mdat. The other 118 files were video-only intermediates with moov at the end. No truncated containers were found. The longest path was 152 characters on fixed drive S:.
+- Remuxed all 118 intermediates with stream copy and fast-start. Each replacement passed ffprobe with matching stream properties before publication. All 130 existing MP4s then passed full FFmpeg decoding with errors treated as fatal.
+- Final export now explicitly sets H.264 High Level 4.2, yuv420p, CRF 18, constant 60 fps, AAC-LC at 192 kbps / 48 kHz, and fast-start. Final videos, scene clips, and joined visual tracks are staged as .tmp.mp4 on the destination volume and atomically published after a successful encode and validation. Simulated encoder failure and an incomplete container both left the destination intact.
+- Ran the offline Shorts CLI with --mock --force. The 12.50-second [test export](output/verification/mp4-compat/output/20261126_111416_233992_nvidia-vs-apple_01/nvidia-vs-apple_shorts.mp4) passed ffprobe with H.264 High Level 4.2, 1080×1920, 60 fps, yuv420p, and AAC-LC at 48 kHz. Its five intermediate files passed as well. The final inventory contains 136 fast-start MP4s and zero staged MP4s.
+- The file checks did not identify a cause for Windows Media Player error 0xc10100aa. If it recurs, the next step is to reproduce playback with the exact affected file in the same player.
+
+## Phase 9 — Export Permissions and Week 1 Refresh
+
+- Completed on 2026-11-26. The refreshed package is indexed in [the upload sheet](output/upload_sheet.csv).
+
+- Confirmed the permission cause on 2026-11-26. The latest Day 1 final had an explicit owner-only-style DACL while its run directory granted inherited Users read access. Older MP4s also returned Access is denied under the sandbox account.
+- Restored parent-folder inheritance with icacls on all 136 pre-existing MP4s. The follow-up checked inherited BUILTIN Users read rights and opened each nonempty file for reading.
+- MP4 staging now uses a unique sibling .tmp.mp4, verifies the container, restores the parent policy on Windows, and atomically publishes the final path with chmod 0644. The offline mock confirmed inherited read access for its final MP4 and all five intermediate MP4s.
+- Prefetched and verified real raster marks for all 14 Week 1 entities. Added Wikimedia assets for BYD, Walmart and SpaceX where the earlier cache lacked an adequate logo.
+- Rerendered Days 2–7 with Phase 7 layouts, cached logos, and live Brian Multilingual narration at +2%. Malformed Cloudflare replies on Days 2, 5, and 6 used the reviewed topic stories. The upload sheet prefers completed live-narrated exports and retains the repaired Phase 7 Day 1 video.
+- S: ran short of space. Moved 62 render intermediates created during this run, about 203 MiB, to the local Temp folder yt-week1-20261126-render-work. Days 5 and 6 reused their recordings and completed scenes there before atomic publication to output/. The finished videos are all on S:.
+- Checked all 162 MP4s currently in output/ for inherited Users read access and successful file open. All seven selected exports passed ffprobe and fast-start checks at 1080×1920, 60 fps, H.264 High 4.2/yuv420p and AAC-LC at 48 kHz. They run 35.22–41.37 seconds with integrated audio at −14.07 to −14.01 LUFS.
+- Verified real logo paths for all seven selected videos and all seven original 7:30 p.m. IST slots from November 25 through December 1. Days 1–6 use all five Phase 7 templates. SpaceX vs NASA uses four, since its cost, payload, and cost-per-kg comparisons are in different units.
+- Next step is to open the selected MP4s from the upload sheet for final playback and editorial review before uploading.
+
+## Phase 10 — Continuous Narration and Audio Mastering
+
+- Completed on 2026-11-26. Christopher Neural is the default at `+0%` rate and `+0Hz` pitch. `--voice en-US-GuyNeural` and `--voice en-US-AriaNeural` were both tested against Edge.
+- Edge synthesizes the full story in one pass with ellipsis pauses. The original MP3 and absolute word offsets are preserved. Text alignment assigns each boundary to `scene_00` through `scene_09`. The video aims for a quarter-second breath at each cut and can cut earlier if the next word starts sooner.
+- The bundled FFmpeg lacks SoX support. Mastering uses its double-precision SWR resampler at 48 kHz, a constant narration gain, the −28 LUFS ambient bed, and soft effects. The AAC master is measured after encoding and muxed without a second audio encode.
+- Ran the forced Topic #1 CLI. After switching resamplers, resumed assembly from that run's live Christopher recording and ten completed clips. The [final export](output/20261126_121657_557853_nvidia-vs-apple-market-cap-race-2016-to-2026_01/nvidia-vs-apple-market-cap-race-2016-to-2026_shorts.mp4) passed ffprobe and full decoding at 1080×1920, 60 fps, H.264/AAC, and 43.17 seconds. It measured −14.10 LUFS and −1.54 dBTP with a −28.00 LUFS bed. Verified inherited Windows Users read access. The seven-row upload sheet selects the new Day 1 export.
+- All 98 original word boundaries matched the scene timeline. All ten cuts followed the last word by 250–262.5 ms. The encoded narration measured zero lag at ten sampled passages, and four encoded karaoke frames showed active highlighting. The [offline mock](output/verification/continuous-voice/output/20261126_122205_951101_nvidia-vs-apple_01/nvidia-vs-apple_shorts.mp4) passed at 12.50 seconds.
+- Saved same-script voice previews for [Christopher](output/voice_samples/sample_christopher.mp3) at 10.24 seconds and [Guy](output/voice_samples/sample_guy.mp3) at 10.12 seconds. Next step is to listen to both previews and choose the narrator before applying the voice change to other topics.
+
+## Phase 11 — Week 1 Launch Pack
+
+- Completed on 2026-11-26. The [upload sheet](output/upload_sheet.csv) now lists only the seven launch Shorts and links each final file and its metadata.
+- Replaced the Week 1 topic list with seven consumer-hook stories. The launch schedule starts at 7:30 p.m. IST on November 26, 2026 and runs daily through December 2. The new queue takes over the upload sheet once all seven live exports verify.
+- Added a video-time money clock, a segmented receipt, a two-curve portfolio simulator with drawdown markers, and proportional scale comparisons. The six-template launch rotation uses original graphics, cached brand PNGs, and the existing audio-timed captions. Ten logo PNGs were verified in the asset cache.
+- The scripts use sourced chart data, an immediate spoken hook, and eight to eleven words per scene with continuous Christopher Neural delivery. The iPhone story labels the roughly $700 as a retail-to-build gap. The Costco story labels combo profit as undisclosed. Figures, scope, and source links are recorded in each upload draft.
+- Verified on an offline Starbucks Short that the final export is published before scene clips, the joined visual track, procedural SFX, and staging files are removed. A separate 12.50-second mock verified that `--keep-intermediates` retains the scene clips and assembly inputs.
+- `python main.py --batch 7 --topics-file topics_week1.txt --force` finished with exit code 0. Six selected exports used reviewed narration after Cloudflare replies failed validation. The revised prompt passed on the Amazon rerender. Its closing counter runs through the exact 35.00-second finish with Christopher’s natural pace.
+- Independent ffprobe checks passed for all seven selected MP4s at 1080×1920, 60 fps, H.264/yuv420p, AAC at 48 kHz, and fast-start. Video and audio matched within one frame. Durations span 30.03–35.40 seconds. Integrated loudness spans −14.32 to −14.01 LUFS and true peaks span −1.63 to −1.52 dBTP. All seven opened with inherited Windows Users read access and passed the intermediate-file cleanup audit.
+- Next step is the YouTube Studio publishing review using the exact files and 7:30 p.m. IST slots in the upload sheet.
