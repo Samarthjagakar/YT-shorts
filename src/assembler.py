@@ -15,8 +15,9 @@ import numpy as np
 
 from .runtime import FPS, atomic_mp4, ffmpeg_path, probe_media, scene_frames
 from .scriptwriter import VideoScript
+from .story_edits import REVEALS, editorial_lead, reveal_frame
 from .typography import fit_text_to_box
-from .voiceover import WordTiming
+from .voiceover import WordTiming, numeric_word
 
 FINAL_LOUDNESS = "loudnorm=I=-14:TP=-1.5:LRA=7"
 BED_LOUDNESS = "loudnorm=I=-28:TP=-9:LRA=7"
@@ -32,18 +33,23 @@ def _ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{whole:02d}.{centis:02d}"
 
 
-def _caption_chunks(words: list[WordTiming], width: int):
+def _caption_chunks(words: list[WordTiming], width: int, phrases: bool = False):
     chunk = []
+    limit = 6 if phrases else 3
     for word in words:
-        tokens = word.text.upper().translate(str.maketrans("\\{}", "＼｛｝")).split()
-        for offset in range(0, len(tokens), 3):
-            end = min(offset + 3, len(tokens))
+        display = word.text if phrases else word.text.upper()
+        tokens = display.translate(str.maketrans("\\{}", "＼｛｝")).split()
+        for offset in range(0, len(tokens), limit):
+            end = min(offset + limit, len(tokens))
             segment = replace(word, text=" ".join(tokens[offset:end]),
                               start=word.start + (word.end - word.start) * offset / len(tokens),
                               end=word.start + (word.end - word.start) * end / len(tokens))
             proposed = " ".join(item.text for item in [*chunk, segment])
-            if chunk and (len(proposed.split()) > 3
-                          or fit_text_to_box(proposed, width, 96, 76, 1).size < 64):
+            if chunk and (len(proposed.split()) > limit
+                          or fit_text_to_box(proposed, width, 146 if phrases else 96,
+                                             76, 2 if phrases else 1).size < 64
+                          or phrases and (segment.start - chunk[-1].end > .28
+                                          or chunk[-1].text.endswith((".", "?", "!", ",")))):
                 yield chunk
                 chunk = []
             chunk.append(segment)
@@ -61,7 +67,7 @@ def _round_pill(width: int, height: int) -> str:
             f"l 0 {r} b 0 {r-c} {r-c} 0 {r} 0")
 
 
-def write_karaoke_ass(words: list[WordTiming], path: Path, mode: str) -> None:
+def write_karaoke_ass(words: list[WordTiming], path: Path, mode: str, *, phrases: bool = False) -> None:
     width, height = ((1080, 1920) if mode == "shorts" else (1920, 1080))
     left, right = round(width * .06), round(width * (.85 if mode == "shorts" else .94))
     center_x, center_y = (left + right) // 2, round(height * .68)
@@ -81,10 +87,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
     for _, scene_words in groupby(words, key=lambda word: word.scene_index):
-        chunks = list(_caption_chunks(list(scene_words), text_width))
+        chunks = list(_caption_chunks(list(scene_words), text_width, phrases))
         for group_index, group in enumerate(chunks):
             plain = " ".join(word.text for word in group)
-            layout = fit_text_to_box(plain, text_width, 96, 76, 1)
+            layout = fit_text_to_box(plain, text_width, 146 if phrases else 96, 76, 2 if phrases else 1)
             pill_w, pill_h = layout.width + 76, max(94, layout.height + 40)
             pill = (fr"{{\an7\pos({center_x-pill_w//2},{center_y-pill_h//2})\bord0\shad0"
                     fr"\1c&H18100D&\1a&H19&\p1}}{_round_pill(pill_w, pill_h)}")
@@ -93,6 +99,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 group_end = min(group_end, chunks[group_index + 1][0].start)
             if _ass_time(group_end) > _ass_time(group[0].start):
                 events.append(f"Dialogue: 0,{_ass_time(group[0].start)},{_ass_time(group_end)},Caption,,0,0,0,,{pill}")
+            if phrases:
+                if _ass_time(group_end) <= _ass_time(group[0].start):
+                    continue
+                lines = []
+                for words_in_line in layout.lines:
+                    tokens = [r"{\c&H00D7FF&}"+token+r"{\c&HFFFFFF&}" if numeric_word(token)
+                              or token.casefold().strip(".,?!") in {"estimate","leftover","profit","marketing"}
+                              else token for token in words_in_line.split()]
+                    lines.append(" ".join(tokens))
+                line = fr"{{\an5\pos({center_x},{center_y})\fs{layout.size}}}" + r"\N".join(lines)
+                events.append(f"Dialogue: 1,{_ass_time(group[0].start)},{_ass_time(group_end)},Caption,,0,0,0,,{line}")
+                continue
             for i, word in enumerate(group):
                 tokens = [r"{\c&H00D7FF&}" + part.text + r"{\c&HFFFFFF&}" if i == j else part.text
                           for j, part in enumerate(group)]
@@ -103,14 +121,41 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     path.write_text(header + "\n".join(events) + "\n", encoding="utf-8-sig")
 
 
-def synthesize_sfx(script: VideoScript, path: Path) -> None:
+def synthesize_sfx(script: VideoScript, path: Path, words: list[WordTiming] | None = None) -> None:
     rate = 48_000
     frames = sum(scene_frames(scene.duration_seconds) for scene in script.scenes)
     audio = np.zeros(frames * (rate // FPS), dtype=np.float32)
     rng, cursor = np.random.default_rng(8241), 0
-    for scene in script.scenes:
+    def layer(signal, start, gain):
+        end = min(start + len(signal), len(audio))
+        if end > start:
+            audio[start:end] += gain * signal[:end-start]
+
+    timeline = {}
+    lead = editorial_lead(script.topic)
+    for word in words or []:
+        if numeric_word(word.text):
+            timeline.setdefault(word.scene_index, []).append(round(word.start * rate))
+    for index, scene in enumerate(script.scenes):
         start = cursor * (rate // FPS)
         cursor += scene_frames(scene.duration_seconds)
+        if lead and index != REVEALS[lead][0]:
+            continue
+        if not lead and scene.visual_type in {"live_counter", "wealth_race", "bar_race"}:
+            t = np.arange(1056) / rate
+            tick = np.sin(2*np.pi*2340*t) * (1-np.exp(-1100*t)) * np.exp(-178*t)
+            for onset in range(start+1800, cursor*(rate//FPS)-400, 8640):
+                layer(tick,onset,.043)
+        if lead or scene.visual_type == "scale_shock" or (scene.visual_type == "finale" and index):
+            onset = next(iter(timeline.get(index, ())), start+round(.16*rate))
+            if lead:
+                onset = reveal_frame(words or [], start//(rate//FPS), scene.duration_seconds, lead)*(rate//FPS)
+            t = np.arange(14400)/rate
+            sub = np.sin(2*np.pi*(62*t-29*t*t))*np.exp(-12*t)*(1-np.exp(-150*t))
+            thud = np.sin(2*np.pi*(154*t-145*t*t))*np.exp(-47*t)*(1-np.exp(-300*t))
+            layer(.72*sub+.28*thud,onset,.23)
+        if lead:
+            continue
         if scene.sfx == "none":
             continue
         length = .34 if scene.sfx == "whoosh" else .15
@@ -122,8 +167,7 @@ def synthesize_sfx(script: VideoScript, path: Path) -> None:
                                  np.ones(12, dtype=np.float32) / 12, mode="same")
         elif scene.sfx == "pop":
             signal = np.sin(2 * math.pi * (240 + 900 * t) * t) * np.exp(-24 * t)
-        end = min(start + count, len(audio))
-        audio[start:end] += .12 * signal[:end - start]
+        layer(signal,start,.12)
     with wave.open(str(path), "wb") as output:
         output.setnchannels(1)
         output.setsampwidth(2)
@@ -184,8 +228,9 @@ def _master_audio(narration: Path, sfx: Path, bed: Path, duration: float, path: 
     if not math.isfinite(voice_lufs):
         raise RuntimeError("Narration is too quiet to master")
     # Set the voice-to-bed balance with a constant gain, leaving dynamics to the final master.
-    mix = (f"[0:a]{voice_filter},volume={-14 - voice_lufs:.2f}dB[voice];"
-           "[1:a]volume=0.35[fx];[voice][fx][2:a]amix=inputs=3:duration=longest:normalize=0,"
+    mix = (f"[0:a]{voice_filter},volume={-14 - voice_lufs:.2f}dB,apad,asplit[voice][key];"
+           "[2:a][key]sidechaincompress=threshold=0.055:ratio=3.2:attack=14:release=280[bed];"
+           "[1:a]volume=0.35[fx];[voice][fx][bed]amix=inputs=3:duration=first:normalize=0,"
            f"atrim=end_sample={round(duration * 48_000)}")
     inputs = [narration, sfx, bed]
     stats = _loudness_stats(inputs, f"{mix},{FINAL_LOUDNESS}:print_format=json[a]")
@@ -220,8 +265,8 @@ def assemble(script: VideoScript, clips: list[Path], narration: Path, words: lis
         escaped = clip.resolve().as_posix().replace("'", "'\\''")
         lines.extend([f"file '{escaped}'", f"duration {scene_frames(scene.duration_seconds) / FPS:.6f}"])
     concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    write_karaoke_ass(words, captions, mode)
-    synthesize_sfx(script, sfx)
+    write_karaoke_ass(words, captions, mode, phrases=bool(editorial_lead(script.topic)))
+    synthesize_sfx(script, sfx, words)
     with atomic_mp4(joined) as staging:
         subprocess.run([ffmpeg_path(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
                         "-i", str(concat_list), "-c", "copy", "-movflags", "+faststart",

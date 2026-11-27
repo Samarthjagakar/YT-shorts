@@ -5,6 +5,7 @@ import json
 import math
 import re
 import subprocess
+from bisect import bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -15,10 +16,15 @@ from matplotlib.colors import to_rgb
 from PIL import Image, ImageDraw, ImageOps
 
 from .logos import logo_path, preload_logos
+from .launch_pack import get_story
+from .launch_visuals import Canvas, opening as launch_opening, payoff as launch_payoff
+from .media_fetcher import fetch_photos
 from .runtime import FPS, atomic_mp4, ffmpeg_path, scene_frames
 from .scriptwriter import EXPLAINER_VISUALS, Scene, VideoScript
+from .story_edits import BUILD_COST, GAP, IPHONE_BEATS, RETAIL_PRICE, REVEALS, reveal_frame
 from .typography import paint_text
 from .week1 import get_battle
+from .voiceover import WordTiming, numeric_word
 
 SHORTS_SIZE = (1080, 1920)
 LONG_SIZE = (1920, 1080)
@@ -617,7 +623,7 @@ def _explainer_value(value, unit):
     return _format_value(value, unit, 2 if unit == "$B" else 0)
 
 
-def _explainer_scene(image, draw, stage, scene, progress, brands):
+def _explainer_scene(image, draw, stage, scene, progress, brands, editorial=False):
     data, kind = scene.chart_data, scene.visual_type
     x0, x1, cx = stage.left, stage.right, stage.center
     y = stage.y
@@ -627,11 +633,17 @@ def _explainer_scene(image, draw, stage, scene, progress, brands):
     colors = [lead.color, brands[1].color if len(brands) > 1 else "#77B8FF", "#FF82B0", "#F8C266"]
     if kind == "wealth_race":
         colors[1] = "#79B8FF"
-    _header(draw, stage, data["title"], lead.color, {
+    category = {
         "live_counter": "THE MONEY CLOCK", "cost_breakdown": "THE RECEIPT",
         "wealth_race": "HISTORICAL PORTFOLIO SIMULATION", "scale_shock": "COMPARE THE SCALE",
         "bar_race": "THE NUMBERS", "finale": "THE TAKEAWAY",
-    }[kind])
+    }[kind]
+    if editorial:
+        _pill(draw, stage, {"live_counter": "MONEY CLOCK", "cost_breakdown": "THE RECEIPT",
+                           "wealth_race": "PORTFOLIO", "scale_shock": "THE SCALE",
+                           "bar_race": "THE COMPARISON", "finale": "THE TAKEAWAY"}[kind], lead.color)
+    else:
+        _header(draw, stage, data["title"], lead.color, category)
     _glow_card(draw, (x0, y(.222), x1, y(.594)), lead.color, stage)
 
     def text(box, value, size=72, fill=WHITE, lines=1, center=False):
@@ -747,11 +759,235 @@ def _explainer_scene(image, draw, stage, scene, progress, brands):
     _source(draw, stage, scene)
 
 
+MOODS = {"growth": "#10B981", "shock": "#EF4444", "scale": "#F59E0B"}
+STORY_MOODS = {"Apple": "shock", "Nvidia": "growth", "Amazon": "scale", "Starbucks": "growth",
+               "Costco": "shock", "Ferrari": "scale", "OpenAI": "growth"}
+
+
+@dataclass(frozen=True)
+class Editorial:
+    kind: str
+    accent: str
+    source: str
+    photos: tuple[Image.Image, ...] = ()
+    hits: tuple[int, ...] = ()
+    photo_labels: tuple[str, ...] = ()
+    lead: str | None = None
+    total_frames: int = 0
+
+
+# Each entry is a narrative beat and one or two independently framed shots.
+# Match credited subjects so a partial cache cannot put the wrong logo on a photo.
+PHOTO_BEATS = {
+    "Apple": {1: (("natural titanium", "Apple"),)},
+    "Nvidia": {1: (("iphone 7", "Apple"),), 5: (("nvidia headquarters", "Nvidia"),)},
+    "Amazon": {1: (("fulfillment center", "Amazon"),)},
+    "Starbucks": {1: (("coffee in a starbucks mug", "Starbucks"),)},
+    "Costco": {1: (("hot-dog combo", "Costco"),)},
+    "Ferrari": {1: (("ferrari 296 gtb img", "Ferrari"), ("toyota corolla", "Toyota"))},
+    "OpenAI": {1: (("pioneer building", "OpenAI"),)},
+}
+PHOTO_TEMPLATES = {"photo_callout", "photo_handoff"}
+
+
+def _pill(draw, stage, label, accent):
+    x0, x1 = stage.left, min(stage.right, stage.left+stage.s(352))
+    y0, y1 = stage.y(.105), stage.y(.158)
+    draw.rounded_rectangle((x0,y0,x1,y1), radius=stage.s(28), fill="#101827", outline=accent, width=stage.s(3))
+    paint_text(draw, (x0+12,y0+6,x1-12,y1-6), label, stage.s(46), "#F8FAFC", lines=1, center=True)
+
+
+def _spring(progress):
+    return 1 - math.exp(-6*progress) * math.cos(10*progress)
+
+
+@lru_cache(maxsize=4)
+def _paper(size):
+    rng = np.random.default_rng(779)
+    noise = rng.integers(0, 256, (size[1]//4, size[0]//4), dtype=np.uint8)
+    return Image.fromarray(noise).resize(size, Image.Resampling.NEAREST).convert("RGB")
+
+
+@lru_cache(maxsize=12)
+def _launch_plate(size, palette):
+    return Image.blend(_background(Stage(*size),palette,0), _paper(size), .032)
+
+
+def _photo_plate(path):
+    with Image.open(path) as source:
+        plate = source.convert("RGB")
+    w, h = plate.size
+    yy, xx = np.ogrid[-1:1:complex(h), -1:1:complex(w)]
+    weights = np.clip(1 - .32*(xx*xx+yy*yy) - .18*np.maximum(yy, 0), .29, 1)
+    return Image.fromarray((np.asarray(plate) * weights[..., None]).astype(np.uint8))
+
+
+def _photo_window(photo, size, progress):
+    w, h = photo.size
+    zoom = 1 + .085*progress
+    clip_h = min(h*.83, w*size[1]/size[0])/zoom
+    clip_w = clip_h*size[0]/size[1]
+    cx = w*(.5 + .020*(progress-.5))
+    cy = h*(.455 + .035*progress)
+    box = (max(0, cx-clip_w/2), max(0, cy-clip_h/2),
+           min(w, cx+clip_w/2), min(h, cy+clip_h/2))
+    return photo.resize(size, Image.Resampling.BILINEAR, box=box)
+
+
+def _iphone_scene(image, draw, stage, progress, look):
+    """Give each beat its own layout, with one readable result at a time."""
+    left, right, accent = stage.left, stage.right, look.accent
+    y, s = stage.y, stage.s
+
+    def text(message, top, bottom, size, color=WHITE, *, center=False, lines=1):
+        paint_text(draw, (left, y(top), right, y(bottom)), message, s(size), color,
+                   center=center, lines=lines)
+
+    def rule(top, right_edge=right, color="#405064"):
+        draw.line((left,y(top),right_edge,y(top)),fill=color,width=s(3))
+
+    def money(amount):
+        return f"${amount:,.0f}"
+
+    kind = look.kind
+    if kind in {"iphone_hook", "iphone_loop"}:
+        text("iPhone 16 Pro Max", .12, .19, 72)
+        rule(.219, left+s(98), accent)
+        text(money(GAP), .255, .443, 255, accent)
+        text("Estimated retail-to-build gap", .462, .520, 60)
+        text("Where does the gap go?", .543, .606, 62, MUTED)
+    elif kind == "iphone_product":
+        if look.photos:
+            top, bottom = y(.075), y(.475)
+            frame = _photo_window(look.photos[0], (right-left,bottom-top), progress)
+            image.paste(frame, (left,top))
+        else:
+            text("iPhone 16 Pro Max", .19, .39, 110, lines=2)
+        text(money(RETAIL_PRICE), .487, .578, 125, accent)
+        text("U.S. launch price · 2024", .586, .627, 47, MUTED)
+    elif kind == "iphone_build":
+        text("Estimated build cost", .126, .203, 76)
+        text(money(BUILD_COST), .232, .391, 208, accent)
+        for i, label in enumerate(("Parts", "Packaging", "Assembly")):
+            top = .42 + i*.065
+            rule(top)
+            text(label, top+.008, top+.053, 60)
+    elif kind == "iphone_equation":
+        text("The retail-to-build gap", .101, .166, 72)
+        for i, (label, amount) in enumerate((("U.S. retail price", money(RETAIL_PRICE)),
+                                              ("Estimated build", "−"+money(BUILD_COST)))):
+            top = .19+i*.10
+            paint_text(draw, (left,y(top+.016),stage.center-s(18),y(top+.072)), label, s(54), MUTED)
+            paint_text(draw, (stage.center,y(top),right,y(top+.082)), amount, s(101), WHITE, lines=1, center=True)
+        realized = round(stage.clock*FPS) >= look.hits[0]
+        rule(.402, color=accent if realized else "#405064")
+        if realized:
+            text("= "+money(GAP), .413, .545, 168, accent, center=True)
+            text("Before other costs", .553, .609, 68, center=True)
+    elif kind == "iphone_costs":
+        text("Other costs still apply", .123, .205, 86, lines=2)
+        for i, label in enumerate(("Research & development", "Marketing", "Other expenses")):
+            top = .264+i*.105
+            rule(top,left+round((right-left)*_ease(progress*2-i*.19)),accent)
+            text(label,top+.016,top+.09,66)
+    elif kind == "iphone_margin":
+        text(money(GAP), .128, .277, 195, accent)
+        text("Estimated gap", .291, .351, 70)
+        rule(.394)
+        text("Other costs still come out of this gap.", .435, .574, 77, lines=2)
+    else:
+        text("Apple does not disclose", .17, .232, 62, MUTED)
+        text("Profit per iPhone", .25, .448, 120, lines=2)
+        rule(.493, left+s(100), accent)
+        text("Build cost alone cannot tell us.", .527, .605, 66, lines=2)
+    text("Apple launch price · TD Cowen teardown estimate", .036, .061, 27, MUTED)
+
+
+def _editorial_scene(image, draw, stage, scene, progress, brands, look):
+    data = scene.chart_data
+    x0, x1 = stage.left, stage.right
+    accent = look.accent
+    spring = _spring(min(1, progress*4))
+    shift = stage.s(90)*(1-spring)
+    top, bottom = stage.y(.224)+round(shift), stage.y(.523)+round(shift)
+    _pill(draw, stage, {"photo_callout": "IN FOCUS", "photo_handoff": "THE CONTRAST",
+                       "map_spotlight": "U.S. PRICING", "stamp_reveal": "THE FINE PRINT",
+                       "pictogram_scale": "THE SCALE"}[look.kind], accent)
+    _glow_card(draw, (x0,top,x1,bottom), accent, stage)
+    lead = brands[0]
+    if look.photos:
+        left, width, height = x0+9, x1-x0-18, bottom-top-18
+        second = len(look.photos) == 2 and progress >= .5
+        shot = int(second)
+        phase = (progress*2-shot) if len(look.photos) == 2 else progress
+        frame = _photo_window(look.photos[shot], (width,height), phase)
+        image.paste(frame, (left,top+9))
+        if look.photo_labels:
+            lead = _brand(look.photo_labels[shot],shot)
+    elif look.kind == "pictogram_scale":
+        values = data.get("values", [1,1])
+        max_value = max(values)
+        for j, (name,value) in enumerate(zip(data.get("labels", ["First","Second"]), values, strict=True)):
+            y = top + stage.s(42) + j*(bottom-top-stage.s(55))//len(values)
+            paint_text(draw,(x0+22,y,x0+stage.s(206),y+stage.s(56)),name,stage.s(41),"#EEF2F9")
+            paint_text(draw,(x0+stage.s(212),y,x0+stage.s(365),y+stage.s(56)),
+                       _explainer_value(value,data.get("unit","")),stage.s(35),accent,lines=1)
+            fields = x1-x0-stage.s(400)
+            step = fields/10
+            for i in range(10):
+                xi = x0+stage.s(377)+round(i*step)
+                yi = y+stage.s(26)
+                r = min(round(step*.37), stage.s(15))
+                draw.rounded_rectangle((xi-r,yi-r,xi+r,yi+r),radius=max(2,r//2),
+                                       fill=accent if i < math.ceil(10*value/max_value*_ease(progress*2)) else "#283447")
+    if look.kind == "map_spotlight":
+        # Simplified contiguous U.S. silhouette used only on U.S.-price beats.
+        outline = ((0,12),(10,8),(18,11),(31,11),(35,7),(53,10),(61,15),(71,13),(79,17),(91,9),(96,11),
+                   (91,24),(85,29),(80,36),(76,39),(75,51),(69,44),(58,43),(53,48),(47,54),(41,43),
+                   (32,39),(28,44),(20,39),(15,34),(9,36),(5,28))
+        middle = stage.center
+        scale = (x1-x0)*.006
+        cy = (top+bottom)//2
+        points = [(middle+round((x-48)*scale), cy+round((y-28)*scale)) for x,y in outline]
+        draw.polygon(points, fill="#113147", outline=accent, width=stage.s(4))
+        for i in range(3):
+            radius = stage.s(8+((progress*115+i*19)%57))
+            draw.ellipse((middle-radius,cy-radius,middle+radius,cy+radius),outline=accent,width=stage.s(3))
+        draw.ellipse((middle-7,cy-7,middle+7,cy+7),fill="#FFF8E8")
+    if look.kind == "stamp_reveal":
+        cx, cy = stage.center, (top+bottom)//2+round(shift*1.7)
+        wid, hei = stage.s(254)*spring, stage.s(59)*spring
+        if wid > 18 and hei > 12:
+            for side,label,color in ((-1,"MYTH","#EF4444"),(1,"REALITY",accent)):
+                x = cx+round(side*(wid*.57+9))
+                box = (x-round(wid/2),cy-round(hei/2),x+round(wid/2),cy+round(hei/2))
+                draw.rounded_rectangle(box,radius=stage.s(7),fill="#111825",outline=color,width=stage.s(4))
+                paint_text(draw,(box[0]+4,box[1]+3,box[2]-4,box[3]-3),label,stage.s(50),color,lines=1,center=True)
+            draw.line((cx-round(wid*.88),cy+hei//4,cx-round(wid*.27),cy-hei//4),fill="#EF4444",width=stage.s(5))
+    title = data.get("title", data.get("metric", "THE TAKEAWAY"))
+    if look.kind == "photo_handoff":
+        title = lead.name
+    y0, y1 = stage.y(.546), stage.y(.612)
+    end = x0+round((x1-x0)*_ease(progress*2.5))
+    if end > x0+2:
+        draw.rounded_rectangle((x0,y0,end,y1),radius=stage.s(21),fill="#182539",outline=accent,width=stage.s(3))
+    paint_text(draw,(x0+stage.s(90),y0+4,x1-14,y1-4),title.upper(),stage.s(57),"#F6F7FA",lines=1)
+    _badge(image, draw, lead, x0+stage.s(46), (y0+y1)//2, stage.s(31))
+
+
+def _camera(image, amount):
+    if amount <= 0:
+        return image
+    w,h = image.size
+    x,y = w*amount/2,h*amount/2
+    return image.resize((w,h), Image.Resampling.BILINEAR, box=(x,y,w-x,h-y))
+
+
 def render_frame(scene: Scene, size: tuple[int, int], progress: float, clock: float = 0,
                  brands: tuple[Brand, Brand] | None = None,
                  history: dict[tuple[str, str], list[float]] | None = None,
                  opening: bool = False, *, beat: VisualBeat | None = None,
-                 overall: float = 0) -> Image.Image:
+                 overall: float = 0, look: Editorial | None = None) -> Image.Image:
     stage = Stage(*size, clock)
     explainer = scene.visual_type in EXPLAINER_VISUALS
     if explainer:
@@ -761,10 +997,27 @@ def render_frame(scene: Scene, size: tuple[int, int], progress: float, clock: fl
         chart = scene.chart_data
         labels = chart.get("labels") or [chart.get("left_label", "Side A"), chart.get("right_label", "Side B")]
         brands = (_brand(labels[0], 0), _brand(labels[1], 1))
-    image = _background(stage, brands, clock)
+    palette = brands if look is None else (Brand(brands[0].name,look.accent,brands[0].asset),brands[1])
+    image = _launch_plate(size, palette).copy() if look and look.lead else _background(stage, palette, clock)
+    if look and not look.lead:
+        image = Image.blend(image, _paper(size), .032)
     draw = ImageDraw.Draw(image)
-    if explainer:
-        _explainer_scene(image, draw, stage, scene, progress, subjects)
+    if look and look.lead and look.kind in {"launch_hook", "launch_alt", "launch_reveal"}:
+        canvas = Canvas(draw,stage,look.accent)
+        if look.kind == "launch_reveal":
+            launch_payoff(canvas,look.lead,clock,look.hits[0])
+        else:
+            launch_opening(canvas,look.lead,clock,look.total_frames,"b" if look.kind == "launch_alt" else "a")
+        return image
+    if look and look.kind in IPHONE_BEATS:
+        _iphone_scene(image, draw, stage, progress, look)
+        return image
+    if look and look.kind in PHOTO_TEMPLATES | {"map_spotlight","stamp_reveal","pictogram_scale"}:
+        _editorial_scene(image, draw, stage, scene, progress, brands, look)
+    elif explainer:
+        if look:
+            subjects = (Brand(subjects[0].name,look.accent,subjects[0].asset),*subjects[1:])
+        _explainer_scene(image, draw, stage, scene, progress, subjects, editorial=look is not None)
     elif beat and beat.kind == "race":
         _bar_scene(image, draw, stage, beat.snapshots[-1], progress, history or {})
     elif beat and beat.kind == "growth":
@@ -785,7 +1038,16 @@ def render_frame(scene: Scene, size: tuple[int, int], progress: float, clock: fl
                           {"title": names, "subtitle": data.get("title", data.get("metric", "HEAD TO HEAD"))},
                           scene.sfx, scene.duration_seconds)
         _title_scene(image, draw, stage, scene, progress, brands, opening)
-    y = stage.y(.016)
+    if look and not look.lead:
+        x0,x1 = stage.left,stage.right
+        y0,y1 = stage.y(.038),stage.y(.080)
+        draw.rounded_rectangle((x0,y0,x1,y1),radius=stage.s(15),fill="#101827",outline="#32435B")
+        pulse = stage.s(6+3*(.5+.5*math.sin(clock*8)))
+        x, y = x0+stage.s(24), (y0+y1)//2
+        draw.ellipse((x-pulse,y-pulse,x+pulse,y+pulse),fill=look.accent)
+        paint_text(draw, (x0+stage.s(49),y0+5,x1-10,y1-5),
+                   f"SOURCE: {look.source}",stage.s(28),"#D5E0EF",lines=1)
+    y = stage.y(.016 if not look else .025)
     draw.line((stage.left,y,stage.right,y), fill="#223249", width=stage.s(4))
     if overall > 0:
         end = stage.left + round((stage.right-stage.left) * min(1, overall))
@@ -795,29 +1057,44 @@ def render_frame(scene: Scene, size: tuple[int, int], progress: float, clock: fl
 
 def _frames(scene: Scene, size: tuple[int, int], start_frame: int,
             brands: tuple[Brand, Brand] | None, history: dict[tuple[str, str], list[float]],
-            beat: VisualBeat | None, total_frames: int) -> Iterator[bytes]:
+            beat: VisualBeat | None, total_frames: int, look: Editorial | None = None,
+            previous: Image.Image | None = None, frame_limit: int | None = None) -> Iterator[bytes]:
     count = scene_frames(scene.duration_seconds)
-    for frame in range(count):
-        yield render_frame(scene, size, frame / max(count - 1, 1), (start_frame+frame) / FPS,
-                           brands, history, start_frame == 0, beat=beat,
-                           overall=(start_frame+frame)/max(1,total_frames-1)).tobytes()
+    for frame in range(count if frame_limit is None else min(count, frame_limit)):
+        absolute = start_frame+frame
+        image = render_frame(scene, size, frame/max(count-1,1), absolute/FPS, brands, history,
+                             start_frame == 0, beat=beat, overall=absolute/max(1,total_frames-1), look=look)
+        if look and look.hits:
+            index = bisect_right(look.hits,absolute)-1
+            if index >= 0:
+                elapsed = (absolute-look.hits[index])/FPS
+                if elapsed < .18:
+                    phase = elapsed/.18
+                    image = _camera(image, (.012+.032*math.sin(math.pi*phase))*(1-phase))
+        if previous is not None and frame < round(.25*FPS):
+            phase = frame/round(.25*FPS)
+            image = Image.blend(_camera(previous,.045*phase), _camera(image,.038*(1-phase)), _ease(phase))
+        yield image.tobytes()
 
 
 def render_scene(scene: Scene, path: Path, mode: str = "shorts", *, start_frame: int = 0,
                  brands: tuple[Brand, Brand] | None = None,
                  history: dict[tuple[str, str], list[float]] | None = None,
-                 beat: VisualBeat | None = None, total_frames: int | None = None) -> Path:
+                 beat: VisualBeat | None = None, total_frames: int | None = None,
+                 look: Editorial | None = None, previous: Image.Image | None = None,
+                 frame_limit: int | None = None) -> Path:
     size = SHORTS_SIZE if mode == "shorts" else LONG_SIZE
     path.parent.mkdir(parents=True, exist_ok=True)
     command = [ffmpeg_path(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
                "-s", f"{size[0]}x{size[1]}", "-framerate", str(FPS), "-i", "-", "-an", "-c:v", "libx264",
-               "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+               "-preset", "ultrafast", "-threads", "3", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
     with atomic_mp4(path) as staging:
         with subprocess.Popen([*command, str(staging)], stdin=subprocess.PIPE) as process:
             try:
                 assert process.stdin is not None
                 total = total_frames or scene_frames(scene.duration_seconds)
-                for frame in _frames(scene, size, start_frame, brands, history or {}, beat, total):
+                for frame in _frames(scene, size, start_frame, brands, history or {}, beat, total, look, previous,
+                                     frame_limit):
                     process.stdin.write(frame)
                 process.stdin.close()
             except BaseException:
@@ -829,8 +1106,16 @@ def render_scene(scene: Scene, path: Path, mode: str = "shorts", *, start_frame:
     return path
 
 
-def render_script(script: VideoScript, directory: Path, mode: str = "shorts",
-                  *, fetch_logos: bool = False) -> list[Path]:
+@dataclass(frozen=True)
+class SceneShot:
+    start_frame: int
+    beat: VisualBeat
+    look: Editorial
+    history: dict[tuple[str, str], list[float]]
+
+
+def plan_render(script: VideoScript, *, fetch_logos: bool = False,
+                words: list[WordTiming] | None = None) -> tuple[tuple[Brand, Brand], list[SceneShot], dict]:
     battle = get_battle(script.topic)
     labels = [battle.left, battle.right] if battle else next(
         (scene.chart_data["labels"] for scene in script.scenes if scene.visual_type == "bar_chart_race"),
@@ -851,18 +1136,87 @@ def render_script(script: VideoScript, directory: Path, mode: str = "shorts",
     logo_assets = preload_logos(slugs, network=fetch_logos)
     _logo_original.cache_clear()
     _icon.cache_clear()
-    directory.mkdir(parents=True, exist_ok=True)
-    plan = {"logos": logo_assets, "scenes": [beat.kind for beat in beats]}
-    (directory / "visual_plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    story = get_story(script.topic)
+    lead = story.brands[0] if story else ""
+    iphone = lead == "Apple"
     total = sum(scene_frames(scene.duration_seconds) for scene in script.scenes)
-    clips, cursor = [], 0
-    for index, (scene, beat) in enumerate(zip(script.scenes, beats, strict=True)):
+    assets = fetch_photos(script.topic, network=fetch_logos)
+    shots, used, cursor = [], set(), 0
+    scene_photos = []
+    mood = STORY_MOODS.get(lead, "shock" if re.search(r"loss|crash|gap",script.topic,re.I) else "growth")
+    if iphone:
+        mood = "scale"
+    source = {"Apple":"APPLE / TEARDOWN ESTIMATE","Nvidia":"SEC / MARKET DATA","Amazon":"SEC / FY2025",
+              "Starbucks":"STARBUCKS FY2025","Costco":"COSTCO FILINGS","Ferrari":"COMPANY FILINGS / ECB",
+              "OpenAI":"UBS / REUTERS ESTIMATES"}.get(lead,"ILLUSTRATIVE DATA" if not fetch_logos else "SEE SOURCE NOTES")
+    hits = {index: tuple(sorted({math.floor(word.start*FPS+1e-7) for word in words or []
+                                if word.scene_index == index and numeric_word(word.text)}))
+            for index in range(len(script.scenes))}
+    for index, (scene, beat) in enumerate(zip(script.scenes,beats,strict=True)):
+        photos, labels = [], []
+        requested = PHOTO_BEATS.get(lead, {}).get(index, ())
+        if not story and index == 0 and assets:
+            requested = ((assets[0][1]["title"].casefold(), ""),)
+        for needle, label in requested:
+            match = next(((path, credit) for path, credit in assets
+                          if needle in credit["title"].casefold() and path not in used), None)
+            if match:
+                path, _ = match
+                photos.append(path)
+                labels.append(label)
+                used.add(path)
+        kind = beat.kind
+        if iphone:
+            kind = IPHONE_BEATS[index]
+        elif lead and index == 0:
+            kind = "launch_hook"
+        elif lead and index == REVEALS[lead][0]:
+            kind = "launch_reveal"
+        elif photos:
+            kind = "photo_handoff" if len(photos) == 2 else "photo_callout"
+        elif scene.visual_type == "scale_shock" and index in {2,3,5,6}:
+            kind = "pictogram_scale"
+        elif (lead, index) == ("Costco", 3):
+            kind = "stamp_reveal"
+        if lead:
+            hits[index] = (reveal_frame(words or [],cursor,scene.duration_seconds,lead),) if index == REVEALS[lead][0] else ()
+        look = Editorial(kind, MOODS[mood], source, tuple(map(_photo_plate, photos)), hits[index],
+                         tuple(labels) if all(labels) else (), lead or None, total)
+        scene_photos.append([path.name for path in photos])
         history = {}
         for point in beat.snapshots[:-1]:
             data = point.chart_data
             for label, value in zip(data["labels"], data["values"], strict=True):
                 history.setdefault((_key(clean_entity(label)), data["unit"]), []).append(value)
-        clips.append(render_scene(scene, directory / f"scene_{index:02d}.mp4", mode,
-                                  start_frame=cursor, brands=brands, history=history, beat=beat, total_frames=total))
+        shots.append(SceneShot(cursor, beat, look, history))
         cursor += scene_frames(scene.duration_seconds)
+    plan = {"logos": logo_assets, "scenes": [shot.look.kind for shot in shots], "mood": mood,
+            "number_punch_frames": sorted({frame for frames in hits.values() for frame in frames}),
+            "scene_photos": scene_photos, "photo_credits": [credit for path,credit in assets if path in used]}
+    return brands, shots, plan
+
+
+def transition_frame(script: VideoScript, shots: list[SceneShot], index: int, size: tuple[int, int],
+                     brands: tuple[Brand, Brand], total: int) -> Image.Image | None:
+    if index == 0 or shots[index].look.lead or shots[index].look.photos or shots[index-1].look.photos:
+        return None
+    frame = shots[index].start_frame-1
+    previous = shots[index-1]
+    return render_frame(script.scenes[index-1], size, 1, frame/FPS, brands, previous.history,
+                        beat=previous.beat, look=previous.look, overall=frame/max(1,total-1))
+
+
+def render_script(script: VideoScript, directory: Path, mode: str = "shorts",
+                  *, fetch_logos: bool = False, words: list[WordTiming] | None = None) -> list[Path]:
+    brands, shots, plan = plan_render(script, fetch_logos=fetch_logos, words=words)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "visual_plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    total = sum(scene_frames(scene.duration_seconds) for scene in script.scenes)
+    size = SHORTS_SIZE if mode == "shorts" else LONG_SIZE
+    clips = []
+    for index, (scene, shot) in enumerate(zip(script.scenes, shots, strict=True)):
+        clips.append(render_scene(scene, directory / f"scene_{index:02d}.mp4", mode,
+                                  start_frame=shot.start_frame, brands=brands, history=shot.history,
+                                  beat=shot.beat, total_frames=total, look=shot.look,
+                                  previous=transition_frame(script, shots, index, size, brands, total)))
     return clips

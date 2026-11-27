@@ -1,6 +1,7 @@
 """Measured, full-text layouts shared by graphics and burned captions."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from PIL import ImageDraw, ImageFont
@@ -34,7 +35,8 @@ class TextLayout:
 
 
 @lru_cache(maxsize=4096)
-def fit_text_to_box(text: str, width: int, height: int, preferred: int, max_lines: int = 2) -> TextLayout:
+def fit_text_to_box(text: str, width: int, height: int, preferred: int, max_lines: int = 2, *,
+                    font_at: Callable[[int], ImageFont.FreeTypeFont] = bold_font) -> TextLayout:
     """Wrap at word breaks and shrink to the box while preserving the complete text."""
     words = text.split()
     if width <= 0 or height <= 0 or preferred < 1 or max_lines not in (1, 2):
@@ -49,7 +51,7 @@ def fit_text_to_box(text: str, width: int, height: int, preferred: int, max_line
     chosen = None
     while low <= high:
         size = (low + high) // 2
-        font = bold_font(size)
+        font = font_at(size)
         gap = max(2, round(.18 * size))
         fits = []
         for lines in candidates:
@@ -70,10 +72,11 @@ def fit_text_to_box(text: str, width: int, height: int, preferred: int, max_line
 
 def paint_text(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], text: str,
                preferred: int, color: str | tuple[int, int, int], *,
-               lines: int = 2, center: bool = False) -> TextLayout:
+               lines: int = 2, center: bool = False,
+               font_at: Callable[[int], ImageFont.FreeTypeFont] = bold_font) -> TextLayout:
     left, top, right, bottom = box
-    layout = fit_text_to_box(text, right - left, bottom - top, preferred, lines)
-    font = bold_font(layout.size)
+    layout = fit_text_to_box(text, right - left, bottom - top, preferred, lines, font_at=font_at)
+    font = font_at(layout.size)
     y = top + (bottom - top - layout.height) // 2
     for line, width, height in zip(layout.lines, layout.widths, layout.heights, strict=True):
         x = left + ((right - left - width) // 2 if center else 0)

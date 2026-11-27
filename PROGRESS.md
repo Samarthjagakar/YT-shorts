@@ -111,3 +111,47 @@
 - `python main.py --batch 7 --topics-file topics_week1.txt --force` finished with exit code 0. Six selected exports used reviewed narration after Cloudflare replies failed validation. The revised prompt passed on the Amazon rerender. Its closing counter runs through the exact 35.00-second finish with Christopher’s natural pace.
 - Independent ffprobe checks passed for all seven selected MP4s at 1080×1920, 60 fps, H.264/yuv420p, AAC at 48 kHz, and fast-start. Video and audio matched within one frame. Durations span 30.03–35.40 seconds. Integrated loudness spans −14.32 to −14.01 LUFS and true peaks span −1.63 to −1.52 dBTP. All seven opened with inherited Windows Users read access and passed the intermediate-file cleanup audit.
 - Next step is the YouTube Studio publishing review using the exact files and 7:30 p.m. IST slots in the upload sheet.
+
+## Phase 12 — MetricFlow Thumbnails and Days 8–30 Queue
+
+- Completed on 2026-11-27. Every new render saves a MetricFlow `thumbnail.png` at 1080×1920 for Shorts or 1280×720 for Long-Form. The Pillow layout uses a dark grid, spotlight, cached logo medallions, fitted three- or four-word headlines, and emerald or gold stat cards.
+- Ran `python main.py --generate-thumbnails-from-csv output/upload_sheet.csv`. All seven Week 1 images are linked by `thumbnail_path` in the [upload sheet](output/upload_sheet.csv). Their run folders hold the PNGs and metadata. The sheet points directly to the existing MP4s in `output final/`. SHA-256 checks confirmed all seven MP4s stayed byte-for-byte identical. A standard sheet rebuild preserved both sets of links.
+- Visually reviewed all seven portrait thumbnails. Reprobed the seven Week 1 exports with ffprobe and verified automatic PNG generation with an offline 12.00-second Shorts render and 12.50-second Long-Form render. Both mock exports passed H.264/AAC checks. The mock Day 8 export used the December 3 slot.
+- Added [23 topics for Days 8–30](topics_days8_to_30.txt) covering pricing and unit economics, historical investment simulations, revenue clocks, and scale comparisons. The queue maps to 7:30 p.m. IST from December 3 through December 25. The new topics are planning prompts and still need sourced figures before publication.
+- Next step is to review the figures and sources for Days 8–14 and run `python main.py --batch 7 --topics-file topics_days8_to_30.txt` to render the Week 2 queue.
+
+## Phase 12 — Documentary Edition and Week 1 Rerender
+
+- Completed on 2026-11-27. The [upload sheet](output/upload_sheet.csv) and [review dashboard](output/dashboard.html) select the seven new edits for November 27 through December 3 at 7:30 p.m. IST.
+- Added a no-key Wikimedia Commons photo cache, licensed image credits in the upload copy, and portrait plates with safe product framing. Added contextual photo cuts, pictogram comparisons, split wipes, U.S. pricing maps, and myth/reality stamps.
+- Added three story palettes, source tickers, background grain, spring entrances, callout boxes, quarter-second inter-scene transitions, and 0.18-second camera punches tied to the saved word timestamps. The seven story plans cut top heading/category copy from 321 to 112 words, excluding data labels, captions, and the new source ticker.
+- Added procedural counter clicks and reveal impacts, plus FFmpeg sidechain ducking under the continuous Christopher Neural narration. Reviewed spoken endings now lead back into their opening hooks.
+- Added three title choices, playlist groupings, and pinned comments to metadata and the upload sheet. The local dashboard previews the video and thumbnail and copies upload text.
+- An offline 28.00-second editorial Short passed FFprobe. A separate `--mode long --compile-from-csv` test passed at 1920×1080 and 60 fps with three embedded chapters, YouTube chapter text starting at 00:00, and a 1280×720 thumbnail.
+- Ran `python main.py --batch 7 --topics-file topics_week1.txt --force` successfully. A separate iPhone rerender corrected framing on the tall product photo. Costco and Ferrari used reviewed scripts after Cloudflare responses failed validation. All seven use live Christopher Neural narration.
+- Audited 19 attributed Commons photos and 56 frame-aligned number punches. All five new templates appear in the launch pack. The dashboard has seven matching video and thumbnail previews and 42 copy buttons.
+- FFprobe verified all seven selected exports at 1080×1920 and 60 fps with H.264/AAC and fast-start. Durations span 30.43–35.82 seconds, including exactly 35.00 seconds for Amazon. Audio measured −14.20 to −14.08 LUFS and −1.65 to −1.50 dBTP. Checked inherited Windows read permissions and automatic removal of staged clips and procedural SFX.
+- The existing 23-topic Days 8–30 queue now maps to December 4–26 at 7:30 p.m. IST, following the revised Week 1 slots. The next step is to review and replace the scheduled files in Studio using the local dashboard.
+
+### Week 1 photo and comparison revision
+
+- Completed on 2026-11-27. Replaced rotating photo assignments with story-specific cuts. The launch pack now uses ten unique photos at one or two per Short. The iPhone and Nvidia photos appear on separate narration beats. Ferrari and Toyota cut between individually framed shots with matching logos. Maps and stamps use dedicated graphics.
+- A 12.50-second offline render and all seven revised exports passed ffprobe. The seven Shorts retain their original AAC packets and frame counts. Reviewed the updated photography and comparison timing in encoded frames. The [dashboard](output/dashboard.html) and [upload sheet](output/upload_sheet.csv) point to the revised cuts at the established local slots.
+- Next step is to review the seven revised cuts in the dashboard before publishing.
+
+### iPhone editorial polish pilot
+
+- Completed on 2026-11-27. The iPhone Short opens with the estimated $714 retail-to-build gap, then changes composition for the product shot, build estimate, calculation, other costs, and disclosure. The result reads “Before other costs.” The final shot returns to the opening question.
+- The calculation resolves at 13.85 seconds and holds for 2.20 seconds. The edit keeps the original Christopher narration and 77 word timestamps, with 16 phrase captions and one synchronized camera punch and sound cue.
+- The 28.00-second offline render and the [30.43-second live-narrated pilot](output/20261127_143727_766151_iphone-editorial_01/how-apple-makes-700-profit-on-one-1-200-iphone_shorts.mp4) passed ffprobe. Reviewed encoded opening, reveal and disclosure frames on mute. The pilot measures −14.20 LUFS and −1.58 dBTP. The dashboard and upload sheet link the pilot in the Day 1 slot.
+- Next step is to build the Amazon money-clock edit around the sales-versus-profit reveal and test alternate opening frames one at a time.
+
+### Week 1 editorial rollout and opening A/B review
+
+- Completed on 2026-11-27. The [dashboard](output/dashboard.html) and [upload sheet](output/upload_sheet.csv) link seven editorial cuts and seven alternate openers at the established launch slots.
+- Extended the editorial treatment across Week 1. Amazon starts its estimated sales clock at $0 and compares sales with net income on one scale. Ferrari starts with one car and shows the estimated 51-Toyota equivalent. Each main reveal gives the source and calculation basis in the same frame.
+- The edits reuse the existing narration and timings, group captions into phrases, and reserve the camera punch and effects for one reveal per Short.
+- Added local opener A/B review to the upload dashboard. Each full-length B export changes the opening graphic during the first 1.20 seconds. Audio packets, captions, and edit timing are shared.
+- The six-story rerender and the 35.00-second offline Amazon test passed. All 14 final exports passed ffprobe and Windows read-access checks. Each pair matched frame counts and AAC hashes. Sampled opening frames differed visibly and the shared frames after the cut matched within encoding noise.
+- Reviewed the encoded Amazon and Ferrari evidence frames on mute. All seven payoffs hold for 1.28–3.30 seconds. The original Christopher narration and edit timelines were reused.
+- Rebuild opener pairs with `python main.py --opening-review-from-csv output/upload_sheet.csv`. The next step is to compare early viewer retention after both variants receive comparable traffic with the same title and thumbnail.

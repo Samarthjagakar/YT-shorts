@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 from datetime import date, datetime, timedelta
@@ -9,11 +10,14 @@ from fractions import Fraction
 from pathlib import Path
 
 from src.assembler import BED_LOUDNESS, assemble, measure_loudness
+from src.compilation import compile_from_csv
 from src.launch_pack import START as LAUNCH_START, STORIES, get_story
-from src.metadata import (IST, make_metadata, next_upload_date, read_completed, topic_key,
+from src.metadata import (IST, make_metadata, next_upload_date, queued_days, read_completed, read_topics, topic_key,
                           write_metadata, write_upload_sheet)
+from src.opening_review import review_from_csv
 from src.runtime import FPS, probe_media, scene_frames
 from src.scriptwriter import VideoScript, generate_script, mock_requested, save_script
+from src.thumbnails import generate_from_csv, generate_thumbnail
 from src.visuals import LONG_SIZE, SHORTS_SIZE, render_script
 from src.voiceover import VOICE, VOICES, WordTiming, synthesize
 
@@ -87,7 +91,7 @@ def build(topic: str, mode: str, mock: bool, root: Path, day: int, start: date, 
     words = speech.words
     save_script(script, directory / "script.json")
     print(f"[Day {day}] Rendering {len(script.scenes)} audio-timed scenes at 60 FPS ({speech.voice})", flush=True)
-    clips = render_script(script, directory, mode, fetch_logos=not offline)
+    clips = render_script(script, directory, mode, fetch_logos=not offline, words=words)
     final = directory / f"{_slug(topic)}_{mode}.mp4"
     verification = {}
 
@@ -97,7 +101,9 @@ def build(topic: str, mode: str, mock: bool, root: Path, day: int, start: date, 
     print(f"[Day {day}] Compositing captions and normalizing audio", flush=True)
     assemble(script, clips, narration, words, final, mode, verify_output=verify,
              keep_intermediates=keep_intermediates)
-    item = make_metadata(script, final, root, mode, day, start, speech.voice, verification)
+    generate_thumbnail(final, mode, topic, script)
+    plan = json.loads((directory / "visual_plan.json").read_text(encoding="utf-8"))
+    item = make_metadata(script, final, root, mode, day, start, speech.voice, verification, plan["photo_credits"])
     write_metadata(item, directory / "metadata.json")
     print(f"[Day {day}] Verified: {final} ({verification['video_seconds']:.2f}s)", flush=True)
     return item
@@ -109,12 +115,30 @@ def parse_args() -> argparse.Namespace:
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--topic")
     inputs.add_argument("--topics-file", type=Path, help="One topic per line")
+    inputs.add_argument("--generate-thumbnails-from-csv", type=Path, metavar="CSV",
+                        help="Generate thumbnails and update the CSV without rendering videos")
+    inputs.add_argument("--compile-from-csv", type=Path, metavar="CSV",
+                        help="Compile chaptered landscape video from finished exports (use --mode long)")
+    inputs.add_argument("--opening-review-from-csv", type=Path, metavar="CSV",
+                        help="Build local A/B opening previews for finished Week 1 Shorts")
     parser.add_argument("--batch", type=int, help="Limit the number of topics (defaults to Week 1 without a topic)")
     parser.add_argument("--mock", action="store_true", help="Use deterministic offline script and audio")
     parser.add_argument("--force", action="store_true", help="Render a fresh version of an already verified topic")
     parser.add_argument("--keep-intermediates", action="store_true", help="Keep scene clips and assembly inputs")
     parser.add_argument("--voice", choices=VOICES, default=VOICE)
     args = parser.parse_args()
+    if args.opening_review_from_csv:
+        if args.mode != "shorts" or args.batch is not None or args.mock or args.force or args.keep_intermediates:
+            parser.error("--opening-review-from-csv runs independently on finished Shorts")
+        return args
+    if args.compile_from_csv:
+        if args.mode != "long" or args.batch is not None or args.mock or args.force or args.keep_intermediates:
+            parser.error("--compile-from-csv requires --mode long and runs independently of video renders")
+        return args
+    if args.generate_thumbnails_from_csv:
+        if args.batch is not None or args.force or args.mock or args.keep_intermediates:
+            parser.error("--generate-thumbnails-from-csv runs separately from video renders")
+        return args
     if args.batch is not None and args.batch < 1:
         parser.error("--batch must be at least 1")
     if args.topic is not None and (not args.topic.strip() or args.batch not in {None, 1}):
@@ -125,14 +149,10 @@ def parse_args() -> argparse.Namespace:
         args.topics = [args.topic.strip()]
     else:
         try:
-            lines = (args.topics_file or WEEK_ONE).read_text(encoding="utf-8-sig").splitlines()
+            topics = read_topics(args.topics_file or WEEK_ONE)
         except OSError as exc:
             parser.error(str(exc))
-        topics: dict[str, str] = {}
-        for line in lines:
-            if line.strip() and not line.lstrip().startswith("#"):
-                topics.setdefault(topic_key(line), line.strip())
-        args.topics = list(topics.values())[:args.batch]
+        args.topics = topics[:args.batch]
         if not args.topics or (args.batch is not None and args.batch > len(topics)):
             parser.error("the topics file does not contain enough unique topics")
     return args
@@ -140,6 +160,27 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.opening_review_from_csv:
+        try:
+            count = review_from_csv(args.opening_review_from_csv)
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"Opening review failed: {exc}") from None
+        print(f"Prepared {count} local A/B opening pairs")
+        return
+    if args.compile_from_csv:
+        try:
+            video = compile_from_csv(args.compile_from_csv)
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"Compilation failed: {exc}") from None
+        print(f"Verified chaptered landscape export: {video}")
+        return
+    if args.generate_thumbnails_from_csv:
+        try:
+            count = generate_from_csv(args.generate_thumbnails_from_csv)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Thumbnail generation failed: {exc}") from None
+        print(f"Generated {count} thumbnails and updated {args.generate_thumbnails_from_csv}")
+        return
     root = Path("output")
     root.mkdir(exist_ok=True)
     mock = mock_requested(args.mock)
@@ -153,6 +194,7 @@ def main() -> None:
         index, prior = candidates[0]
         start = datetime.fromisoformat(prior["scheduled_at_ist"]).date() - timedelta(days=index - 1)
     failures = []
+    queue = queued_days()
     write_upload_sheet(root)
     for day, topic in enumerate(args.topics, 1):
         prior = by_topic.get(topic_key(topic))
@@ -163,6 +205,9 @@ def main() -> None:
             topic_start = start
             if story := get_story(topic):
                 day = STORIES.index(story) + 1
+                topic_start = LAUNCH_START
+            elif topic_key(topic) in queue:
+                day = queue[topic_key(topic)]
                 topic_start = LAUNCH_START
             elif prior:
                 day = prior["day"]

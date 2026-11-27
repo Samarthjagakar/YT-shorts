@@ -24,6 +24,15 @@ NATURAL_PITCH = "+0Hz"
 BREATH_SECONDS = .25
 SAMPLE_RATE = 48_000
 TICKS_PER_SECOND = 10_000_000
+_NUMBER_WORDS = frozenset(("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+    "fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety "
+    "hundred thousand million billion trillion half quarter percent dollars dollar bucks buck cents cent euros euro "
+    "yen first second twice").split())
+
+
+def numeric_word(text: str) -> bool:
+    parts = re.findall(r"[a-z]+", text.casefold())
+    return any(char.isdigit() or char in "$€£¥%" for char in text) or bool(parts and all(part in _NUMBER_WORDS for part in parts))
 
 
 @dataclass(frozen=True)

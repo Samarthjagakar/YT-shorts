@@ -262,7 +262,7 @@ def _live_script(raw: dict[str, Any], topic: str, model: str) -> VideoScript:
         raise ScriptValidationError("the first scene must be hook_title")
     if any(not _natural_line(scene.narration) for scene in script.scenes):
         raise ScriptValidationError("narration needs 8–12 spoken words per scene with numerals spelled out")
-    comparisons = [scene for scene in script.scenes if scene.visual_type != "hook_title"]
+    comparisons = [scene for scene in script.scenes if scene.visual_type not in {"hook_title", "finale"}]
     if len(comparisons) < 3 or any("source_note" not in scene.chart_data for scene in comparisons):
         raise ScriptValidationError("include at least three comparison scenes and a source_note on every chart")
     return replace(script, topic=topic, source=model)
@@ -340,7 +340,7 @@ def generate_script(topic: str, mock: bool = False) -> VideoScript:
         if launch:
             return replace(launch, fallback_reason="Cloudflare credentials missing")
         return replace(mock_script(topic), source="fallback", fallback_reason="Cloudflare credentials missing")
-    prompt = f"""Write a punchy Tech & Big-Business Data Battle YouTube Short on {topic!r}.
+    prompt = f"""Write a punchy consumer-first Tech, AI, or Business YouTube Short on {topic!r}.
 Use ten scenes and enter 3.2 for each draft duration_seconds. Actual cuts follow the recording.
 Write exactly 8–12 conversational spoken words per narration line. Spell out spoken numbers.
 Write like a sharp tech storyteller speaking to one person. Have each beat move the story
@@ -348,7 +348,8 @@ from setup to contrast to payoff. Let the charts carry most numbers. Use contrac
 rhetorical question, short contrasting clauses, and commas or an occasional ... for a breath.
 Avoid stat-list phrasing, repeated transitions, tongue-twisters, and empty hype. Open with
 a numeric curiosity gap and pay it off at the end. Include at least
-three dated head-to-head comparisons with realistic rounded figures. Prefer audited
+three dated quantitative scenes in the format that fits the story. The final spoken line
+should lead naturally back into the opening hook on replay. Prefer audited
 filings, company reports or comparable dated snapshots and the latest reliably known figures.
 Do not invent 2026 figures or call older data current. Compare the same units and periods,
 flag estimates and differences in definitions, and use an earlier dated comparison if unsure.
@@ -367,6 +368,17 @@ hook_title with chart_data title and subtitle. Bar charts: bar_chart_race with t
 two labels, two nonnegative numeric values, unit (e.g. "$B") and source_note. KPI cards:
 kpi_split with metric, left_label, left_value, right_label, right_value, source_note and
 optional footer. KPI values are strings with units. Include source and date in each source_note.
+Use these other templates when they fit the supplied topic. Each needs title and brands
+(one to three company names). A live_counter also needs rate (USD per second) and
+source_note. A cost_breakdown or scale_shock also needs labels, values, unit, and
+source_note. Use two to four labeled values for a receipt and two or three for a scale
+comparison. A wealth_race needs years, labels for the investment and benchmark,
+series (two arrays of portfolio values, one value per year), pins and pin_indices
+(matching milestone labels and year indices, or two empty arrays), and source_note.
+Finish on a finale with title, brands, and subtitle if the story suits it.
+For private unit costs, show published aggregates or label estimates. For clocks,
+state the dated averaging period. Label simulated returns with the start/end dates
+and treatment of dividends. Never present unverifiable 2026 figures as facts.
 Keep display titles and labels short. JSON only, no extra keys."""
     battle = get_battle(topic)
     plan = _grounded_plan(battle) if battle else []

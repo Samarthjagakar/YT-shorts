@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from datetime import date
 
-START = date(2026, 11, 26)
+START = date(2026, 11, 27)
 
 
 @dataclass(frozen=True)
@@ -85,7 +85,7 @@ STORIES = (
          ("finale", "But building the phone is only part of the bill.", finale("The missing costs", "R&D · MARKETING · OTHER COSTS", APPLE)),
          ("cost_breakdown", "That leftover still has to cover things like marketing.", APPLE_RECEIPT),
          ("finale", "Apple never tells us exactly what this model earns.", finale("Per-device profit", "UNDISCLOSED BY APPLE", APPLE)),
-         ("cost_breakdown", "Seven hundred is the gap, before Apple's other costs.", APPLE_RECEIPT)),
+         ("cost_breakdown", "That gap is real. Which brings us back to this.", APPLE_RECEIPT)),
     ),
     LaunchStory(
         "If You Invested $1,000 in Nvidia Instead of Buying an iPhone in 2016",
@@ -102,7 +102,7 @@ STORIES = (
          ("wealth_race", "The portfolio recovered, then hit another dip before the boom.", {**NVDA_WEALTH, "reveal_until": 0.80}),
          ("finale", "This assumes you reinvested dividends and never sold shares.", finale("Dividends reinvested", "HISTORICAL · BEFORE FEES AND TAXES", NVDA)),
          ("wealth_race", "Ten years later, that grand became roughly two hundred sixty thousand.", NVDA_WEALTH),
-         ("finale", "That was one extraordinary stock, with real drops along the way.", finale("About $263,000", "JANUARY 2016 → JANUARY 2026", NVDA))),
+         ("finale", "The swings made it brutal. Now replay the original choice.", finale("About $263,000", "JANUARY 2016 → JANUARY 2026", NVDA))),
     ),
     LaunchStory(
         "How Much Money Amazon Makes While You Watch This 35-Second Short",
@@ -116,7 +116,7 @@ STORIES = (
          ("live_counter", "Now switch the clock from sales to net income.", AMZN_INCOME),
          ("finale", "It's a yearly average, so real sales spike and dip.", finale("An average, not a feed", "ANNUAL TOTAL ÷ SECONDS IN 2025", AMZN)),
          ("scale_shock", "At thirty five seconds, revenue is nearly eight hundred thousand.", AMZN_35),
-         ("live_counter", "The profit clock tells a much smaller story instead.", AMZN_INCOME)),
+         ("live_counter", "Net income is smaller. Now reset the clock and ask.", AMZN_INCOME)),
         minimum_seconds=35,
     ),
     LaunchStory(
@@ -132,7 +132,7 @@ STORIES = (
          ("cost_breakdown", "Then other operating expenses took about fifteen dollars more.", SBUX_RECEIPT),
          ("finale", "That leaves about eight dollars of operating income, before taxes.", finale("About $8", "OPERATING INCOME PER $100", SBUX)),
          ("cost_breakdown", "These are corporate averages across stores, products, and licenses.", SBUX_RECEIPT),
-         ("finale", "Turns out serving the coffee costs more than supplying it.", finale("$46 runs the stores", "THE BIGGEST LINE ON THE RECEIPT", SBUX))),
+         ("finale", "Running stores costs the most. So look at your receipt.", finale("$46 runs the stores", "THE BIGGEST LINE ON THE RECEIPT", SBUX))),
     ),
     LaunchStory(
         "Why Costco Loses Money on $1.50 Hot Dogs to Make Billions",
@@ -147,7 +147,7 @@ STORIES = (
          ("bar_race", "The big number it does publish is membership fees.", FEES),
          ("finale", "Those fees topped five billion dollars in one year.", finale("$5.323 billion", "FY2025 MEMBERSHIP FEE REVENUE", COST)),
          ("scale_shock", "That's membership revenue, while net income covers the whole business.", FEES),
-         ("finale", "The hot dog sells lunch and makes membership feel valuable.", finale("Lunch is the hook", "MEMBERSHIP FEES RECUR", COST))),
+         ("finale", "Membership fees are the bigger story. Now picture your lunch.", finale("Lunch is the hook", "MEMBERSHIP FEES RECUR", COST))),
     ),
     LaunchStory(
         "How Much Profit Ferrari Makes Per Car vs Toyota",
@@ -163,7 +163,7 @@ STORIES = (
          ("finale", "Ferrari comes out near one hundred fifty five thousand euros.", finale("About €155,000", "FERRARI GROUP PROFIT ÷ SHIPMENTS", AUTO)),
          ("scale_shock", "Toyota comes out near three thousand, after converting from yen.", AUTO_PROFIT),
          ("finale", "Company profits include other businesses, and reporting periods differ.", finale("Two group ratios", "OTHER BUSINESS LINES INCLUDED", AUTO)),
-         ("scale_shock", "It's roughly fifty times more operating profit per vehicle.", AUTO_PROFIT)),
+         ("scale_shock", "That's the gap per car. Put them side by side.", AUTO_PROFIT)),
     ),
     LaunchStory(
         "How OpenAI Reached 100 Million Users Faster Than TikTok and Instagram",
@@ -179,7 +179,7 @@ STORIES = (
          ("scale_shock", "Instagram had taken about two and a half years.", AI_RACE),
          ("finale", "Using ChatGPT was as simple as typing a question.", finale("Start with a question", "A CHATBOX ON THE WEB", ["OpenAI"])),
          ("scale_shock", "Different estimates and launch dates make this comparison approximate.", AI_RACE),
-         ("finale", "Still, the standout number is two months to that milestone.", finale("About 2 months", "CHATGPT · UBS ESTIMATE", AI))),
+         ("finale", "Two months was the estimate. Now rewind to that launch.", finale("About 2 months", "CHATGPT · UBS ESTIMATE", AI))),
     ),
 )
 
