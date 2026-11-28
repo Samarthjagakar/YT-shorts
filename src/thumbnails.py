@@ -73,10 +73,10 @@ def _copy(topic: str, script: VideoScript | None) -> tuple[str, str, str, str]:
     return "▶", "Follow The Money Trail", topic, GOLD
 
 
-def _logos(video: Path, topic: str) -> list[tuple[str, Image.Image]]:
+def _logos(video: Path, topic: str, brands: tuple[str, ...]) -> list[tuple[str, Image.Image]]:
     story = get_story(topic)
-    if story:
-        names = {re.sub(r"[^a-z0-9]", "", name.casefold()): name for name in story.brands}
+    if brands or story:
+        names = {re.sub(r"[^a-z0-9]", "", name.casefold()): name for name in (brands or story.brands)}
     else:
         try:
             plan = json.loads(video.with_name("visual_plan.json").read_text(encoding="utf-8"))
@@ -131,7 +131,7 @@ def _medallion(image: Image.Image, x: int, y: int, radius: int, logo: Image.Imag
 
 
 def generate_thumbnail(video: Path, mode: str, topic: str, script: VideoScript | None = None, *,
-                       art: tuple[str, str, str, str] | None = None) -> Path:
+                       art: tuple[str, str, str, str] | None = None, brands: tuple[str, ...] = ()) -> Path:
     if mode not in SIZES:
         raise ValueError(f"Unknown video mode: {mode!r}")
     if script is None and video.with_name("script.json").is_file():
@@ -145,7 +145,7 @@ def generate_thumbnail(video: Path, mode: str, topic: str, script: VideoScript |
     text_right = right if portrait else 780
     paint_text(draw, (left, round(h*.08), text_right, round(h*.119)), "METRICFLOW", 49 if portrait else 34, "#CBD9E9")
     draw.rounded_rectangle((left, round(h*.128), left+98, round(h*.134)), radius=4, fill=accent)
-    marks = _logos(video, topic)
+    marks = _logos(video, topic, brands)
     if portrait:
         radius, step = (105, 260) if len(marks) <= 2 else (87, 236)
         middle = (left+right)//2

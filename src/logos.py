@@ -22,6 +22,7 @@ DOMAINS = {
     "amazon": "amazon.com", "walmart": "walmart.com", "spacex": "spacex.com", "nasa": "nasa.gov",
     "starbucks": "starbucks.com", "costco": "costco.com", "ferrari": "ferrari.com",
     "toyota": "toyota.com", "tiktok": "tiktok.com", "instagram": "instagram.com",
+    "mcdonalds": "mcdonalds.com", "visa": "visa.com", "spotify": "spotify.com",
 }
 COMMONS = {
     "byd": ("BYD_Auto_2022_logo.svg", 500),
@@ -37,6 +38,8 @@ COMMONS = {
     "costco": ("Costco_Wholesale_logo_2010-10-26.svg", 500),
     "ferrari": ("Ferrari-Logo.svg", 500), "toyota": ("Toyota_carlogo.svg", 500),
     "tiktok": ("TikTok_logo.svg", 500), "instagram": ("Instagram_logo_2022.svg", 500),
+    "mcdonalds": ("McDonald's_Golden_Arches.svg", 500),
+    "visa": ("Visa_Inc._logo_(2021–present).svg", 500), "spotify": ("Spotify_icon.svg", 500),
 }
 HEADERS = {"User-Agent": "YTVideoEngine/1.0 (local editorial logo cache)"}
 MAX_BYTES = 4 * 1024 * 1024

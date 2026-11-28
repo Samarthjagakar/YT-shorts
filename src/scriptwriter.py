@@ -11,6 +11,7 @@ from typing import Any
 import requests
 from dotenv import load_dotenv
 from .launch_pack import get_story
+from .week_two import get_week_two
 from .runtime import FPS, scene_frames
 from .week1 import FOLLOWUP, Battle, get_battle
 
@@ -331,7 +332,7 @@ def _grounded_script(raw: dict[str, Any], topic: str, model: str, plan: list[Sce
 
 
 def generate_script(topic: str, mock: bool = False) -> VideoScript:
-    story = get_story(topic)
+    story = get_story(topic) or get_week_two(topic)
     launch = _launch_plan(story) if story else None
     if mock_requested(mock):
         return replace(launch, source="mock") if launch else mock_script(topic)

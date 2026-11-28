@@ -1,6 +1,7 @@
 """Build the local review page for the upload queue."""
 from __future__ import annotations
 
+from datetime import datetime
 from html import escape
 from pathlib import Path
 from urllib.parse import quote
@@ -16,6 +17,8 @@ def write_dashboard(root: Path, rows: list[dict]) -> Path:
         mobile = row["mode"] == "shorts"
         video = quote(row["video_file"])
         poster = quote(row.get("thumbnail_path", ""))
+        when = datetime.fromisoformat(row["scheduled_at_ist"])
+        slot = f"{when:%Y-%m-%d} · {when.hour % 12 or 12}:{when:%M %p} IST"
         opening_review = ""
         if row.get("opening_b_file"):
             alternative = quote(row["opening_b_file"])
@@ -34,7 +37,7 @@ def write_dashboard(root: Path, rows: list[dict]) -> Path:
         cards.append(f'''
 <article>
   <div class="heading"><div><p>{values["series_name"]}</p><h2>{values["topic"]}</h2></div>
-  <time>{values["scheduled_at_ist"][:10]} · 7:30 PM IST</time></div>
+  <time datetime="{values["scheduled_at_ist"]}">{slot}</time></div>
   <div class="layout"><div><div class="media {'portrait' if mobile else 'landscape'}">
   <video controls preload="none" playsinline poster="{poster}" src="{video}"></video></div>
   <div class="links"><a href="{video}">Open MP4</a> <a href="{poster}">Open thumbnail</a></div>{opening_review}</div>

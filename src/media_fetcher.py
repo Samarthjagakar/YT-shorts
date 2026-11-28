@@ -10,9 +10,10 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import requests
-from PIL import Image, ImageOps
+from PIL import Image, ImageEnhance, ImageOps
 
 from .launch_pack import get_story
+from .week_two import get_week_two
 
 API = "https://commons.wikimedia.org/w/api.php"
 PHOTO_ROOT = Path(__file__).resolve().parents[1] / "assets" / "photos"
@@ -30,6 +31,16 @@ SOURCES = {
     "Ferrari": ("Ferrari 296 GTB IMG 8865.jpg", "2019 Toyota Corolla front (cropped).jpg",
                 "Ferrari 296 GTB 1X7A6379.jpg"),
     "OpenAI": ("Pioneer Building, San Francisco (2019) -1.jpg", "1515 Third Street.jpg"),
+}
+
+WEEK_TWO_PHOTOS = {
+    "McDonald's": ("McDonald's McDouble.jpg", "McDouble.jpg", "McDonalds burger shop.jpg"),
+    "Microsoft": ("IPhone 1 and iPhone OS 1.jpg", "IPhone.jpg", "Apple iPhone 2G 8GB.jpg"),
+    "Visa": ("Contactless payment 1 2023-06-17.jpeg", "Contactless-payment.jpg", "McDonald's card reader.jpg"),
+    "OpenAI": ("Datacenter Server Racks (22370909788).jpg", "Rack with varoius servers.jpg"),
+    "Spotify": ("Girl listening to music with a smartphone.jpg", "Spotify HK Stockholm.jpg", "Spotify HQ.jpg"),
+    "Netflix": ("Netflix envelope (2655128664).jpg", "Netflix headquarters.jpg", "100 Winchester Circle.jpg"),
+    "Walmart": ("Walmart Supercenter - Stuart, FL.jpg", "Walmart store exterior 5266815680.jpg", "Walmart store front.jpg"),
 }
 
 
@@ -79,14 +90,16 @@ def _save(session: requests.Session, page: dict, folder: Path, refresh: bool) ->
         return None
     name = f"{page['pageid']}.jpg"
     path = folder / name
-    credit = dict(file=name, title=page["title"].removeprefix("File:"), artist=artist, url=url,
+    hook = folder / f"{page['pageid']}_hook.jpg"
+    credit = dict(file=name, hook_file=hook.name, title=page["title"].removeprefix("File:"), artist=artist, url=url,
                   license=license_name, license_url=license_url)
-    if path.is_file() and not refresh:
+    if path.is_file() and hook.is_file() and not refresh:
         return credit
     for download in dict.fromkeys((info.get("thumburl"), info.get("url"))):
         if not download or not any(_host(download, host) for host in ("thumb.wikimedia.org", "upload.wikimedia.org")):
             continue
         stage = folder / f".{uuid4().hex}.jpg"
+        hook_stage = folder / f".{uuid4().hex}.jpg"
         try:
             data = bytearray()
             with session.get(download, stream=True, timeout=(5, 12)) as response:
@@ -97,12 +110,17 @@ def _save(session: requests.Session, page: dict, folder: Path, refresh: bool) ->
                         raise ValueError("Photo exceeds size limit")
             with Image.open(BytesIO(data)) as source:
                 _plate(source).save(stage, format="JPEG", quality=88)
+                pixels = ImageOps.exif_transpose(source).convert("RGB")
+                pixels.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+                ImageEnhance.Contrast(pixels).enhance(1.13).save(hook_stage, format="JPEG", quality=92)
             stage.replace(path)
+            hook_stage.replace(hook)
             return credit
         except (requests.RequestException, OSError, ValueError, Image.DecompressionBombError):
             continue
         finally:
             stage.unlink(missing_ok=True)
+            hook_stage.unlink(missing_ok=True)
     return None
 
 
@@ -117,28 +135,38 @@ def fetch_photos(topic: str, *, network: bool = False, refresh: bool = False) ->
                        if Path(item["file"]).name == item["file"] and (folder / item["file"]).is_file()]
         except (ValueError, TypeError, KeyError):
             credits = []
-    if network and (refresh or len(credits) < 2):
+    week_two = get_week_two(topic)
+    preferred = WEEK_TWO_PHOTOS.get(week_two.brands[0], ()) if week_two else ()
+    has_hook = any(item.get("hook_file") and Path(item["hook_file"]).name == item["hook_file"]
+                   and (folder / item["hook_file"]).is_file() for item in credits)
+    if network and (refresh or len(credits) < 2 or not has_hook):
         story = get_story(topic)
-        files = SOURCES.get(story.brands[0], ()) if story else ()
+        files = SOURCES.get(story.brands[0], ()) if story else preferred
+        order = {name: i for i, name in enumerate(files)}
         folder.mkdir(parents=True, exist_ok=True)
         with requests.Session() as session:
             session.headers["User-Agent"] = "MetricFlow/1.0 (local editorial photo cache)"
             try:
                 if files:
                     pages = _query(session, titles="|".join("File:" + file for file in files))
-                    order = {name: i for i, name in enumerate(files)}
                     pages.sort(key=lambda page: order.get(page["title"].removeprefix("File:"), len(files)))
                 else:
                     pages = _query(session, generator="search", gsrsearch=topic[:90], gsrnamespace=6, gsrlimit=7)
                 for page in pages:
                     record = _save(session, page, folder, refresh)
-                    if record and record not in credits:
-                        credits.append(record)
+                    if record:
+                        existing = next((item for item in credits if item["file"] == record["file"]), None)
+                        if existing:
+                            existing.update(record)
+                        else:
+                            credits.append(record)
                     if len(credits) >= 3 and not refresh:
                         break
             except (requests.RequestException, ValueError):
                 pass
         if credits:
+            if preferred:
+                credits.sort(key=lambda item: order.get(item["title"], len(order)))
             stage = folder / f".{uuid4().hex}.json"
             try:
                 stage.write_text(json.dumps(credits, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -14,12 +14,13 @@ from src.compilation import compile_from_csv
 from src.launch_pack import START as LAUNCH_START, STORIES, get_story
 from src.metadata import (IST, make_metadata, next_upload_date, queued_days, read_completed, read_topics, topic_key,
                           write_metadata, write_upload_sheet)
-from src.opening_review import review_from_csv
+from src.opening_review import review_from_csv, upgrade_week_one_openings
 from src.runtime import FPS, probe_media, scene_frames
 from src.scriptwriter import VideoScript, generate_script, mock_requested, save_script
 from src.thumbnails import generate_from_csv, generate_thumbnail
 from src.visuals import LONG_SIZE, SHORTS_SIZE, render_script
 from src.voiceover import VOICE, VOICES, WordTiming, synthesize
+from src.week_two import get_week_two
 
 WEEK_ONE = Path(__file__).resolve().with_name("topics_week1.txt")
 
@@ -84,7 +85,7 @@ def build(topic: str, mode: str, mock: bool, root: Path, day: int, start: date, 
         print(f"[Day {day}] {outcome}: {script.fallback_reason}", flush=True)
     narration, timestamps = directory / "narration.mp3", directory / "word_timestamps.json"
     print(f"[Day {day}] Synthesizing narration and word timestamps ({script.source})", flush=True)
-    story = get_story(topic)
+    story = get_story(topic) or get_week_two(topic)
     speech = synthesize(script, narration, timestamps, mock=offline, voice=voice,
                         minimum_seconds=story.minimum_seconds if story else 0)
     script = speech.fit_script(script)
@@ -121,12 +122,25 @@ def parse_args() -> argparse.Namespace:
                         help="Compile chaptered landscape video from finished exports (use --mode long)")
     inputs.add_argument("--opening-review-from-csv", type=Path, metavar="CSV",
                         help="Build local A/B opening previews for finished Week 1 Shorts")
+    inputs.add_argument("--upgrade-week-one-openings", type=Path, metavar="CSV",
+                        help="Apply Phase 13 photo openers and the revised slots to Week 1 videos 2–7")
     parser.add_argument("--batch", type=int, help="Limit the number of topics (defaults to Week 1 without a topic)")
+    parser.add_argument("--start-day", type=int, help="First numbered upload slot in the launch calendar")
+    parser.add_argument("--count", type=int, help="Number of Week 1 Shorts to compile")
     parser.add_argument("--mock", action="store_true", help="Use deterministic offline script and audio")
     parser.add_argument("--force", action="store_true", help="Render a fresh version of an already verified topic")
     parser.add_argument("--keep-intermediates", action="store_true", help="Keep scene clips and assembly inputs")
     parser.add_argument("--voice", choices=VOICES, default=VOICE)
     args = parser.parse_args()
+    if args.upgrade_week_one_openings:
+        if args.mode != "shorts" or any((args.batch, args.start_day, args.count, args.force, args.keep_intermediates)):
+            parser.error("--upgrade-week-one-openings runs independently on finished Shorts")
+        return args
+    if args.count is not None and (not args.compile_from_csv or not 3 <= args.count <= 7):
+        parser.error("--count requires --compile-from-csv and a value from 3 to 7")
+    if args.start_day is not None and (args.start_day < 1 or args.opening_review_from_csv
+                                       or args.compile_from_csv or args.generate_thumbnails_from_csv):
+        parser.error("--start-day must be positive and is only used for renders")
     if args.opening_review_from_csv:
         if args.mode != "shorts" or args.batch is not None or args.mock or args.force or args.keep_intermediates:
             parser.error("--opening-review-from-csv runs independently on finished Shorts")
@@ -160,6 +174,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.upgrade_week_one_openings:
+        try:
+            count = upgrade_week_one_openings(args.upgrade_week_one_openings, mock=args.mock)
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"Week 1 opening upgrade failed: {exc}") from None
+        print(f"Verified {count} Week 1 photo opening exports")
+        return
     if args.opening_review_from_csv:
         try:
             count = review_from_csv(args.opening_review_from_csv)
@@ -169,7 +190,7 @@ def main() -> None:
         return
     if args.compile_from_csv:
         try:
-            video = compile_from_csv(args.compile_from_csv)
+            video = compile_from_csv(args.compile_from_csv, count=args.count)
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
             raise SystemExit(f"Compilation failed: {exc}") from None
         print(f"Verified chaptered landscape export: {video}")
@@ -196,14 +217,16 @@ def main() -> None:
     failures = []
     queue = queued_days()
     write_upload_sheet(root)
-    for day, topic in enumerate(args.topics, 1):
+    for day, topic in enumerate(args.topics, args.start_day or 1):
         prior = by_topic.get(topic_key(topic))
         if prior and not args.force:
             print(f"[Day {day}] Skipping verified render: {topic}", flush=True)
             continue
         try:
             topic_start = start
-            if story := get_story(topic):
+            if args.start_day is not None:
+                topic_start = LAUNCH_START
+            elif story := get_story(topic):
                 day = STORIES.index(story) + 1
                 topic_start = LAUNCH_START
             elif topic_key(topic) in queue:

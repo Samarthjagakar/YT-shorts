@@ -236,9 +236,9 @@ def _master_audio(narration: Path, sfx: Path, bed: Path, duration: float, path: 
     stats = _loudness_stats(inputs, f"{mix},{FINAL_LOUDNESS}:print_format=json[a]")
     # Measure the encoded AAC because codec reconstruction can raise the true peak.
     input_options = [part for source in inputs for part in ("-i", str(source.resolve()))]
-    peak_limit = -1.65
-    for _ in range(3):
-        target = f"loudnorm=I=-14:TP={peak_limit:.2f}:LRA=7"
+    loudness_target, peak_limit = -14.0, -1.65
+    for _ in range(5):
+        target = f"loudnorm=I={loudness_target:.2f}:TP={peak_limit:.2f}:LRA=7"
         graph = f"{mix},{_second_pass(target, stats)},{RESAMPLE_48K}[a]"
         subprocess.run([ffmpeg_path(), "-y", "-v", "error", *input_options, "-filter_complex", graph,
                         "-map", "[a]", "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "192k",
@@ -246,9 +246,10 @@ def _master_audio(narration: Path, sfx: Path, bed: Path, duration: float, path: 
         lufs, peak = measure_loudness(path)
         if abs(lufs + 14) <= .5 and peak <= -1.5:
             return stats
-        if peak <= -1.5:
-            break
-        peak_limit -= peak + 1.6
+        if abs(lufs + 14) > .5:
+            loudness_target = min(-12.0, max(-16.0, loudness_target - 14 - lufs))
+        if peak > -1.5:
+            peak_limit -= peak + 1.6
     raise RuntimeError(f"AAC master outside loudness targets: {lufs} LUFS, {peak} dBTP")
 
 

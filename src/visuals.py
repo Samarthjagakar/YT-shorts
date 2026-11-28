@@ -19,6 +19,7 @@ from .logos import logo_path, preload_logos
 from .launch_pack import get_story
 from .launch_visuals import Canvas, opening as launch_opening, payoff as launch_payoff
 from .media_fetcher import fetch_photos
+from .week_two import get_week_two, photo_hook_text
 from .runtime import FPS, atomic_mp4, ffmpeg_path, scene_frames
 from .scriptwriter import EXPLAINER_VISUALS, Scene, VideoScript
 from .story_edits import BUILD_COST, GAP, IPHONE_BEATS, RETAIL_PRICE, REVEALS, reveal_frame
@@ -52,6 +53,8 @@ BRANDS = {name.lower().replace(" ", "").replace("+", ""): Brand(name, color, ass
               ("Starbucks", "#30C890", "starbucks"), ("Costco", "#FF5269", "costco"),
               ("Ferrari", "#FF424D", "ferrari"), ("Toyota", "#9BB5FF", "toyota"),
               ("TikTok", "#55F6E6", "tiktok"), ("Instagram", "#FF709A", "instagram"),
+              ("McDonalds", "#FFC72C", "mcdonalds"), ("Visa", "#356FFF", "visa"),
+              ("Spotify", "#1ED760", "spotify"),
           )}
 ALIASES = {"thewaltdisneycompany": "disney", "disneyplus": "disney", "googlecloud": "google",
            "nasasls": "sls", "amazondotcom": "amazon", "amazoncom": "amazon"}
@@ -774,6 +777,7 @@ class Editorial:
     photo_labels: tuple[str, ...] = ()
     lead: str | None = None
     total_frames: int = 0
+    hook_text: str = ""
 
 
 # Each entry is a narrative beat and one or two independently framed shots.
@@ -788,6 +792,15 @@ PHOTO_BEATS = {
     "OpenAI": {1: (("pioneer building", "OpenAI"),)},
 }
 PHOTO_TEMPLATES = {"photo_callout", "photo_handoff"}
+LAUNCH_PHOTO_HOOKS = {
+    "Nvidia": ("nvidia sign", "$1,000 BECAME WHAT?"),
+    "Amazon": ("amazon bhx2", "WATCH AMAZON SELL"),
+    "Starbucks": ("coffee cup display", "WHERE $100 GOES"),
+    "Costco": ("costco pizza and hot dog", "$1.50 SINCE WHEN?"),
+    "Ferrari": ("ferrari 296 gtb 1x7a", "ONE FERRARI EQUALS?"),
+    "OpenAI": ("1515 third street", "100 MILLION USERS?!"),
+}
+HOOK_CROP_X = {"costco pizza and hot dog": .86, "ferrari 296 gtb 1x7a": .18}
 
 
 def _pill(draw, stage, label, accent):
@@ -983,6 +996,44 @@ def _camera(image, amount):
     return image.resize((w,h), Image.Resampling.BILINEAR, box=(x,y,w-x,h-y))
 
 
+@lru_cache(maxsize=12)
+def _hook_photo(path: Path, center_x: float = .5) -> Image.Image:
+    with Image.open(path) as photo:
+        return ImageOps.fit(photo.convert("RGB"), SHORTS_SIZE, Image.Resampling.LANCZOS,
+                            centering=(center_x, .5))
+
+
+def _kinetic_hook(stage: Stage, look: Editorial, brand: Brand, seconds: float) -> Image.Image:
+    phase = min(1, max(0, seconds) / 1.5)
+    zoom = 1 + .14 * (1 - (1 - phase) ** 2)
+    w, h = stage.width, stage.height
+    dx, dy = w * (1 - 1/zoom) / 2, h * (1 - 1/zoom) / 2
+    image = look.photos[0].resize((w, h), Image.Resampling.BILINEAR, box=(dx, dy, w-dx, h-dy))
+    draw = ImageDraw.Draw(image, "RGBA")
+    burst = min(1, seconds / .4)
+    end = stage.left + round((stage.right-stage.left) * (.16 + .84 * _ease(burst)))
+    points = [(stage.left, stage.y(.62)), (stage.left+(end-stage.left)//3, stage.y(.585)),
+              (stage.left+(end-stage.left)*2//3, stage.y(.598)), (end, stage.y(.51))]
+    alpha = round(225 * (1 - min(1, max(0, seconds-.4)/.32)))
+    if alpha:
+        draw.line(points, fill=(*_rgb(look.accent), alpha//3), width=24, joint="curve")
+        draw.line(points, fill=(255, 255, 255, alpha), width=5, joint="curve")
+        x, y = points[-1]
+        draw.ellipse((x-9,y-9,x+9,y+9), fill=(*_rgb(look.accent), alpha))
+    settle = _ease(seconds / .35)
+    shift = round(46 * (1-settle))
+    x, y = stage.left+83, stage.y(.102)
+    for r, opacity in ((86, 45), (77, 70), (69, 155)):
+        draw.ellipse((x-r,y-r,x+r,y+r), fill=(*_rgb(look.accent), opacity))
+    _badge(image, ImageDraw.Draw(image), brand, x, y, 59)
+    y0, y1 = stage.y(.188) + shift, stage.y(.326) + shift
+    draw.rounded_rectangle((stage.left,y0,stage.right,y1), 30, fill=(10,16,27,218),
+                           outline=(*_rgb(look.accent), 255), width=4)
+    paint_text(draw, (stage.left+26,y0+10,stage.right-26,y1-10), look.hook_text,
+               110, WHITE, lines=2)
+    return image
+
+
 def render_frame(scene: Scene, size: tuple[int, int], progress: float, clock: float = 0,
                  brands: tuple[Brand, Brand] | None = None,
                  history: dict[tuple[str, str], list[float]] | None = None,
@@ -997,6 +1048,8 @@ def render_frame(scene: Scene, size: tuple[int, int], progress: float, clock: fl
         chart = scene.chart_data
         labels = chart.get("labels") or [chart.get("left_label", "Side A"), chart.get("right_label", "Side B")]
         brands = (_brand(labels[0], 0), _brand(labels[1], 1))
+    if look and look.kind == "kinetic_hook" and size == SHORTS_SIZE:
+        return _kinetic_hook(stage, look, brands[0], clock)
     palette = brands if look is None else (Brand(brands[0].name,look.accent,brands[0].asset),brands[1])
     image = _launch_plate(size, palette).copy() if look and look.lead else _background(stage, palette, clock)
     if look and not look.lead:
@@ -1115,7 +1168,7 @@ class SceneShot:
 
 
 def plan_render(script: VideoScript, *, fetch_logos: bool = False,
-                words: list[WordTiming] | None = None) -> tuple[tuple[Brand, Brand], list[SceneShot], dict]:
+                words: list[WordTiming] | None = None, mode: str = "shorts") -> tuple[tuple[Brand, Brand], list[SceneShot], dict]:
     battle = get_battle(script.topic)
     labels = [battle.left, battle.right] if battle else next(
         (scene.chart_data["labels"] for scene in script.scenes if scene.visual_type == "bar_chart_race"),
@@ -1141,6 +1194,14 @@ def plan_render(script: VideoScript, *, fetch_logos: bool = False,
     iphone = lead == "Apple"
     total = sum(scene_frames(scene.duration_seconds) for scene in script.scenes)
     assets = fetch_photos(script.topic, network=fetch_logos)
+    caption = LAUNCH_PHOTO_HOOKS.get(lead)
+    covers = sorted(assets, key=lambda entry: caption[0] not in entry[1]["title"].casefold()) if caption else assets
+    hook_asset = next(((path, path.with_name(credit["hook_file"]), credit["title"].casefold()) for path, credit in covers
+                       if credit.get("hook_file") and Path(credit["hook_file"]).name == credit["hook_file"]
+                       and path.with_name(credit["hook_file"]).is_file()), None)
+    if mode == "shorts" and fetch_logos and not hook_asset:
+        raise RuntimeError(f"No attributed cover photo available for {script.topic}")
+    hook_text = caption[1] if caption else photo_hook_text(script.topic, script.hook)
     shots, used, cursor = [], set(), 0
     scene_photos = []
     mood = STORY_MOODS.get(lead, "shock" if re.search(r"loss|crash|gap",script.topic,re.I) else "growth")
@@ -1149,14 +1210,21 @@ def plan_render(script: VideoScript, *, fetch_logos: bool = False,
     source = {"Apple":"APPLE / TEARDOWN ESTIMATE","Nvidia":"SEC / MARKET DATA","Amazon":"SEC / FY2025",
               "Starbucks":"STARBUCKS FY2025","Costco":"COSTCO FILINGS","Ferrari":"COMPANY FILINGS / ECB",
               "OpenAI":"UBS / REUTERS ESTIMATES"}.get(lead,"ILLUSTRATIVE DATA" if not fetch_logos else "SEE SOURCE NOTES")
+    if week_two := get_week_two(script.topic):
+        source = {"McDonald's":"MCDONALD’S · JUNE 2024", "Microsoft":"MICROSOFT ANNUAL REPORTS",
+                  "Visa":"VISA FY2025 10-K", "OpenAI":"OPENAI · JULY 2025",
+                  "Spotify":"SPOTIFY FY2025 20-F", "Netflix":"SEC FILINGS · 2007–2012",
+                  "Walmart":"WALMART FY2026"}[week_two.brands[0]]
     hits = {index: tuple(sorted({math.floor(word.start*FPS+1e-7) for word in words or []
                                 if word.scene_index == index and numeric_word(word.text)}))
             for index in range(len(script.scenes))}
     for index, (scene, beat) in enumerate(zip(script.scenes,beats,strict=True)):
         photos, labels = [], []
         requested = PHOTO_BEATS.get(lead, {}).get(index, ())
-        if not story and index == 0 and assets:
+        if not story and index == 0 and assets and not (mode == "shorts" and hook_asset):
             requested = ((assets[0][1]["title"].casefold(), ""),)
+        if not story and index == 3 and len(assets) > 1:
+            requested = ((assets[1][1]["title"].casefold(), ""),)
         for needle, label in requested:
             match = next(((path, credit) for path, credit in assets
                           if needle in credit["title"].casefold() and path not in used), None)
@@ -1182,6 +1250,14 @@ def plan_render(script: VideoScript, *, fetch_logos: bool = False,
             hits[index] = (reveal_frame(words or [],cursor,scene.duration_seconds,lead),) if index == REVEALS[lead][0] else ()
         look = Editorial(kind, MOODS[mood], source, tuple(map(_photo_plate, photos)), hits[index],
                          tuple(labels) if all(labels) else (), lead or None, total)
+        if mode == "shorts" and index == 0 and hook_asset:
+            plate, hook_path, photo_title = hook_asset
+            used.add(plate)
+            photos = [hook_path]
+            hits[index] = ()
+            center_x = next((value for prefix, value in HOOK_CROP_X.items() if photo_title.startswith(prefix)), .5)
+            look = Editorial("kinetic_hook", MOODS[mood], source, (_hook_photo(hook_path, center_x),),
+                             lead=lead or None, total_frames=total, hook_text=hook_text)
         scene_photos.append([path.name for path in photos])
         history = {}
         for point in beat.snapshots[:-1]:
@@ -1208,7 +1284,7 @@ def transition_frame(script: VideoScript, shots: list[SceneShot], index: int, si
 
 def render_script(script: VideoScript, directory: Path, mode: str = "shorts",
                   *, fetch_logos: bool = False, words: list[WordTiming] | None = None) -> list[Path]:
-    brands, shots, plan = plan_render(script, fetch_logos=fetch_logos, words=words)
+    brands, shots, plan = plan_render(script, fetch_logos=fetch_logos, words=words, mode=mode)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "visual_plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
     total = sum(scene_frames(scene.duration_seconds) for scene in script.scenes)

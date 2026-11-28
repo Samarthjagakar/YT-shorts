@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .dashboard import write_dashboard
 from .launch_pack import STORIES, get_story
+from .week_two import get_week_two
 from .scriptwriter import VideoScript
 from .thumbnails import THUMBNAIL, THUMBNAIL_COLUMN, resolve_video_path
 from .week1 import get_battle
@@ -65,6 +66,12 @@ def next_upload_date(now: datetime | None = None) -> date:
     return now.date() if now < datetime.combine(now.date(), UPLOAD_TIME) else now.date() + timedelta(days=1)
 
 
+def week_one_slot(day: int) -> datetime:
+    offset, evening = divmod(day - 2, 2)
+    day_date = date(2026, 11, 28) + timedelta(days=offset)
+    return datetime.combine(day_date, time(23 if evening else 19, 30, tzinfo=IST))
+
+
 def _chart_points(script: VideoScript) -> list[str]:
     points = []
     for scene in script.scenes:
@@ -106,7 +113,7 @@ def _title_and_tags(script: VideoScript, points: list[str]) -> tuple[str, list[s
     if battle and script.source not in {"mock", "fallback"}:
         title = WEEK_TITLES[battle.left]
         lead_tag, second_tag = ("SpaceX", "NASA") if battle.left == "Falcon 9" else (battle.left, battle.right)
-    if story := get_story(script.topic):
+    if story := get_story(script.topic) or get_week_two(script.topic):
         return story.title, list(dict.fromkeys([*story.brands, *TAGS, "consumer business"]))[:10]
     if topic_key(script.topic) in queued_days():
         title = script.topic if len(script.topic) < 60 else script.topic[:56].rsplit(" ", 1)[0] + "…"
@@ -119,6 +126,10 @@ def editorial_fields(topic: str, title: str) -> dict:
     if story:
         b, c, series = LAUNCH_VARIANTS[story.brands[0]]
         comment = f"{story.summary} Which number surprised you most?"
+    elif story := get_week_two(topic):
+        b = f"{story.brands[0]}: The Number Behind the Story"
+        c = f"{title[:43].rstrip(' ?.!')} Explained"
+        series, comment = "Behind the Numbers", story.summary
     else:
         b = f"{title[:40].rstrip(' ?.!')} Explained"
         c = f"The Data Behind {topic[:37].rstrip(' ?.!')}"
@@ -142,7 +153,7 @@ def make_metadata(script: VideoScript, video: Path, root: Path, mode: str, day: 
     highlights = [points[index] for index in sorted({0, len(points) // 2, len(points) - 1})] if points else []
     live = script.source not in {"mock", "fallback"}
     note = "" if live else "\n\nOffline draft with illustrative data. Review before publishing."
-    story = get_story(script.topic)
+    story = get_story(script.topic) or get_week_two(script.topic)
     description = (f"{script.hook}\n\n{story.summary}" if story else
                    f"{script.topic}. {script.hook}\n\n" + "\n".join(f"• {point}" for point in highlights))
     battle = get_battle(script.topic)
@@ -156,7 +167,8 @@ def make_metadata(script: VideoScript, video: Path, root: Path, mode: str, day: 
         "topic": script.topic, "mode": mode, "title": title, "description": description,
         **editorial_fields(script.topic, title),
         "tags": tags, "key_data_points": points, "source_urls": refs, "day": day,
-        "scheduled_at_ist": datetime.combine(start + timedelta(days=day - 1), UPLOAD_TIME).isoformat(),
+        "scheduled_at_ist": (week_one_slot(day) if get_story(script.topic) and 2 <= day <= 7
+                             else datetime.combine(start + timedelta(days=day - 1), UPLOAD_TIME)).isoformat(),
         "status": "review_required" if live else "offline_draft",
         "script_source": script.source, "fallback_reason": script.fallback_reason, "voice": voice,
         "video_file": video.relative_to(root).as_posix(),
