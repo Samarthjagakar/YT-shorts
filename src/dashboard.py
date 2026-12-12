@@ -12,13 +12,24 @@ def write_dashboard(root: Path, rows: list[dict]) -> Path:
     cards = []
     for i, row in enumerate(rows):
         values = {key: escape(str(row.get(key, ""))) for key in (
-            "topic", "series_name", "scheduled_at_ist", "title_a", "title_b", "title_c",
+            "topic", "title", "series_name", "scheduled_at_ist", "title_a", "title_b", "title_c",
             "description", "tags", "pinned_comment")}
         mobile = row["mode"] == "shorts"
         video = quote(row["video_file"])
         poster = quote(row.get("thumbnail_path", ""))
         when = datetime.fromisoformat(row["scheduled_at_ist"])
         slot = f"{when:%Y-%m-%d} · {when.hour % 12 or 12}:{when:%M %p} IST"
+        verification = row.get("verification", {})
+        duration = verification.get("video_seconds")
+        loudness = verification.get("integrated_lufs")
+        details = f'<p class="specs">{duration:.2f} s · {loudness:.2f} LUFS</p>' if duration and loudness is not None else ""
+        studio = ""
+        if video_id := row.get("youtube_video_id"):
+            edit = f"https://studio.youtube.com/video/{quote(video_id, safe='')}/edit"
+            privacy = escape(row.get("youtube_privacy_status") or "private")
+            thumbnail_status = escape(row.get("youtube_thumbnail_status") or "pending")
+            studio = (f'<p class="specs"><a href="{edit}">YouTube Studio · {escape(video_id)}</a>'
+                      f' · {privacy} · thumbnail {thumbnail_status}</p>')
         opening_review = ""
         if row.get("opening_b_file"):
             alternative = quote(row["opening_b_file"])
@@ -36,7 +47,7 @@ def write_dashboard(root: Path, rows: list[dict]) -> Path:
                           f'<pre id="{name}">{values[key]}</pre></div>')
         cards.append(f'''
 <article>
-  <div class="heading"><div><p>{values["series_name"]}</p><h2>{values["topic"]}</h2></div>
+  <div class="heading"><div><p>{values["series_name"]}</p><h2>{values["title"] or values["topic"]}</h2>{details}{studio}</div>
   <time datetime="{values["scheduled_at_ist"]}">{slot}</time></div>
   <div class="layout"><div><div class="media {'portrait' if mobile else 'landscape'}">
   <video controls preload="none" playsinline poster="{poster}" src="{video}"></video></div>
@@ -52,6 +63,7 @@ h1{font-size:clamp(2rem,5vw,3.4rem);margin:0 0 36px} h2{margin:0;line-height:1.2
 article{border:1px solid #2b364b;background:#111827;border-radius:16px;padding:22px;margin:0 0 20px}
 .heading{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;margin-bottom:18px}
 .heading p{color:#4ee1ae;margin:0 0 5px}.heading time{color:#c4cfdf;white-space:nowrap}
+.heading .specs{color:#aebbd0;margin:6px 0 0;font-size:.9rem}
 .layout{display:grid;grid-template-columns:minmax(170px,295px) 1fr;gap:22px}
 .media{overflow:hidden;border-radius:12px;background:#080b12}
 .portrait{aspect-ratio:9/16;max-width:240px}.landscape{aspect-ratio:16/9}

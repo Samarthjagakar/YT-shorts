@@ -6,14 +6,19 @@ import json
 import math
 import os
 import re
+import subprocess
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
-from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
+from PIL import Image, ImageDraw, ImageFont, ImageOps, PngImagePlugin
 
+from .consumer_pack import LOUIS_VUITTON_TOPIC, STORIES as CONSUMER_STORIES, consumer_topic
+from .documentary import ROLEX_TOPIC
 from .launch_pack import get_story
 from .logos import logo_path
+from .media_fetcher import scene_photo_path
+from .runtime import ffmpeg_path
 from .scriptwriter import VideoScript
 from .typography import bold_font, paint_text
 
@@ -136,6 +141,11 @@ def generate_thumbnail(video: Path, mode: str, topic: str, script: VideoScript |
         raise ValueError(f"Unknown video mode: {mode!r}")
     if script is None and video.with_name("script.json").is_file():
         script = VideoScript.from_dict(json.loads(video.with_name("script.json").read_text(encoding="utf-8")))
+    if (art is None and mode == "shorts" and script
+            and (script.is_retention_short or script.scenes[0].visual_type == "consumer_price")):
+        return _frame_zero_thumbnail(video)
+    if art is None and mode == "long" and script and script.chapters:
+        return _documentary_thumbnail(video, script)
     stat, headline, qualifier, accent = art or _copy(topic, script)
     w, h = SIZES[mode]
     portrait = h > w
@@ -167,14 +177,61 @@ def generate_thumbnail(video: Path, mode: str, topic: str, script: VideoScript |
     bottom = 1420 if portrait else 637
     paint_text(draw, (left, badge_bottom+102, text_right, bottom), headline.upper(),
                138 if portrait else 94, "#F5F8FC", center=portrait, font_at=_heavy_font)
+    return _save_thumbnail(video, image, headline, stat, qualifier, ", ".join(name for name, _ in marks))
+
+
+def _documentary_thumbnail(video: Path, script: VideoScript) -> Path:
+    size = SIZES["long"]
+    accent = "#FFD672"
+    rolex = script.topic.casefold().startswith(ROLEX_TOPIC.casefold())
+    subject = (CONSUMER_STORIES[LOUIS_VUITTON_TOPIC].title
+               if consumer_topic(script.topic) == LOUIS_VUITTON_TOPIC else script.topic)
+    headline = "THE ROLEX PARADOX" if rolex else subject.upper()
+    qualifier = "SELLING FEWER WATCHES" if rolex else ""
+    image = _background(size, accent)
+    plan_path = video.with_name("visual_plan.json")
+    if plan_path.is_file():
+        credits = json.loads(plan_path.read_text(encoding="utf-8")).get("photo_credits", [])
+        photo = next((scene_photo_path(item["file"]) for item in sorted(
+            credits, key=lambda item: (item["scene_index"] != 1, item["scene_index"]))
+                      if scene_photo_path(item["file"]).is_file()), None)
+        if photo:
+            with Image.open(photo) as source:
+                image.paste(ImageOps.fit(source.convert("RGB"), (744, size[1]), Image.Resampling.LANCZOS), (536, 0))
+            fade = Image.new("RGBA", (240, size[1]))
+            draw = ImageDraw.Draw(fade)
+            for x in range(fade.width):
+                draw.line((x, 0, x, size[1]), fill=(8, 14, 24, round(255 * (1 - x / (fade.width - 1)) ** 1.5)))
+            image.paste(fade, (536, 0), fade.getchannel("A"))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((72, 157, 191, 169), radius=5, fill=accent)
+    paint_text(draw, (72, 197, 682, 517), headline, 128, "#F6F8FF", lines=2, font_at=_heavy_font)
+    if qualifier:
+        paint_text(draw, (76, 547, 648, 598), qualifier, 37, accent, lines=1)
+    return _save_thumbnail(video, image, headline, "", qualifier, "")
+
+
+def _save_thumbnail(video: Path, image: Image.Image, headline: str, stat: str, qualifier: str, logos: str) -> Path:
     path = video.with_name(THUMBNAIL)
     temp = path.with_name(f".{uuid4().hex}.thumbnail.png")
     info = PngImagePlugin.PngInfo()
     for key, value in (("Headline", headline), ("Stat", stat), ("Context", qualifier),
-                       ("Logos", ", ".join(name for name, _ in marks))):
+                       ("Logos", logos)):
         info.add_itxt(key, value)
     try:
         image.save(temp, format="PNG", pnginfo=info)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return path
+
+
+def _frame_zero_thumbnail(video: Path) -> Path:
+    path = video.with_name(THUMBNAIL)
+    temp = path.with_name(f".{uuid4().hex}.thumbnail.png")
+    try:
+        subprocess.run([ffmpeg_path(), "-y", "-loglevel", "error", "-i", str(video),
+                        "-frames:v", "1", "-threads", "1", "-update", "1", str(temp)], check=True)
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)

@@ -7,9 +7,12 @@ import os
 import re
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
+from .consumer_pack import LOUIS_VUITTON_TOPIC, STORIES as CONSUMER_STORIES, consumer_position, consumer_topic
 from .dashboard import write_dashboard
 from .launch_pack import STORIES, get_story
+from .runtime import FPS, chapter_timestamp
 from .week_two import get_week_two
 from .scriptwriter import VideoScript
 from .thumbnails import THUMBNAIL, THUMBNAIL_COLUMN, resolve_video_path
@@ -23,6 +26,7 @@ FIELDS = ("topic", "mode", "title", "description", "tags", "day", "scheduled_at_
           "status", "script_source", "voice", "video_file", "metadata_file")
 EDITORIAL_FIELDS = ("title_a", "title_b", "title_c", "series_name", "pinned_comment", "chapters",
                     "opening_a_frame", "opening_b_frame", "opening_b_file", "opening_test_seconds")
+YOUTUBE_FIELDS = ("youtube_video_id", "youtube_studio_url", "youtube_privacy_status", "youtube_thumbnail_status")
 LAUNCH_VARIANTS = {
     "Apple": ("The $714 Gap Inside a $1,199 iPhone", "What Does a $1,199 iPhone Really Cost to Build?", "Behind the Price"),
     "Nvidia": ("The $1,000 Nvidia Bet That Became $263K", "Would You Buy an iPhone or Nvidia in 2016?", "If You'd Invested"),
@@ -44,7 +48,7 @@ WEEK_TITLES = {
 
 
 def topic_key(topic: str) -> str:
-    return " ".join(topic.casefold().split())
+    return (consumer_topic(topic) or " ".join(topic.split())).casefold()
 
 
 def read_topics(path: Path) -> list[str]:
@@ -70,6 +74,14 @@ def week_one_slot(day: int) -> datetime:
     offset, evening = divmod(day - 2, 2)
     day_date = date(2026, 11, 28) + timedelta(days=offset)
     return datetime.combine(day_date, time(23 if evening else 19, 30, tzinfo=IST))
+
+
+def consumer_slot(topic: str) -> datetime:
+    position = consumer_position(topic)
+    if position is None:
+        raise ValueError(f"Consumer batch topic not found: {topic}")
+    offset, second = divmod(position - 1, 2)
+    return datetime.combine(date(2026, 12, 8) + timedelta(days=offset), time(23 if second else 19, 30, tzinfo=IST))
 
 
 def _chart_points(script: VideoScript) -> list[str]:
@@ -141,7 +153,7 @@ def editorial_fields(topic: str, title: str) -> dict:
 def photo_credit_text(credits: list[dict]) -> str:
     if not credits:
         return ""
-    lines = (f"{photo['title']} — {photo['artist'] or 'Wikimedia Commons'} · "
+    lines = (f"{photo['title']} — {photo['artist'] or photo.get('provider', 'Wikimedia Commons')} · "
              f"{photo['license']} · {photo['url']} {photo['license_url']}".strip() for photo in credits)
     return "\n\nPhoto credits (cropped and color graded)\n" + "\n".join(lines)
 
@@ -153,11 +165,45 @@ def make_metadata(script: VideoScript, video: Path, root: Path, mode: str, day: 
     highlights = [points[index] for index in sorted({0, len(points) // 2, len(points) - 1})] if points else []
     live = script.source not in {"mock", "fallback"}
     note = "" if live else "\n\nOffline draft with illustrative data. Review before publishing."
-    story = get_story(script.topic) or get_week_two(script.topic)
+    consumer = (CONSUMER_STORIES.get(consumer_topic(script.topic))
+                if script.is_retention_short or script.scenes[0].visual_type == "consumer_price" else None)
+    story = None if script.chapters else consumer or get_story(script.topic) or get_week_two(script.topic)
+    editorial = editorial_fields(script.topic, title)
+    if consumer:
+        title = consumer.title
+        tags = [consumer.brand, "consumer prices", "price breakdown", "business explained", "MetricFlow"]
+        editorial = {"title_a": title, "title_b": f"{consumer.brand}: The Story Behind the Price",
+                     "title_c": f"{consumer.brand} by the Numbers",
+                     "series_name": "MetricFlow · Behind the Price",
+                     "pinned_comment": "What price should we break down next?"}
+        if not script.is_retention_short:
+            points = [f"{scene.chart_data['stat']} · {scene.chart_data['label']}" for scene in script.scenes[1:-1]]
     description = (f"{script.hook}\n\n{story.summary}" if story else
                    f"{script.topic}. {script.hook}\n\n" + "\n".join(f"• {point}" for point in highlights))
     battle = get_battle(script.topic)
-    refs = list(story.sources) if story else list(battle.source_urls) if battle and live else []
+    refs = list(script.sources) or (list(story.sources) if story else list(battle.source_urls) if battle and live else [])
+    if script.is_retention_short:
+        title = consumer.title if consumer else script.topic.strip()
+        if "ferrari" in script.topic.casefold() and "celebrities" in script.topic.casefold():
+            title = "The €3.6 Million Ferrari That Sold Out Before Its Reveal"
+            tags = ["Ferrari", "Ferrari F80", "supercars", "limited edition", "MetricFlow"]
+        title = re.sub(r"#\s*", "", title)[:100]
+        points = [f"{callout['amount']} · {callout['label']}" for scene in script.scenes
+                  for callout in scene.chart_data["callouts"]]
+        scope = list(dict.fromkeys(scene.chart_data["source_note"] for scene in script.scenes))
+        description = "\n".join((script.hook, *scope, "", *points))
+        editorial = editorial_fields(script.topic, title)
+        refs = list(script.sources)
+    if script.chapters:
+        known = CONSUMER_STORIES.get(consumer_topic(script.topic))
+        title = known.title if known and consumer_topic(script.topic) == LOUIS_VUITTON_TOPIC else script.topic
+        if known:
+            tags = [known.brand, *TAGS]
+        editorial = editorial_fields(script.topic, title)
+        description = f"{script.hook}\n\n" + "\n".join(
+            f"{chapter_timestamp(start // FPS)} {chapter}" for chapter, start, _ in script.chapter_frames)
+        if not live:
+            note = "\n\nOffline verification draft with procedural narration."
     if refs:
         description += "\n\nSources\n" + "\n".join(refs)
     description += photo_credit_text(photo_credits or [])
@@ -165,9 +211,10 @@ def make_metadata(script: VideoScript, video: Path, root: Path, mode: str, day: 
     thumbnail = video.with_name(THUMBNAIL)
     return {
         "topic": script.topic, "mode": mode, "title": title, "description": description,
-        **editorial_fields(script.topic, title),
+        **editorial,
         "tags": tags, "key_data_points": points, "source_urls": refs, "day": day,
-        "scheduled_at_ist": (week_one_slot(day) if get_story(script.topic) and 2 <= day <= 7
+        "scheduled_at_ist": (consumer_slot(script.topic) if consumer
+                             else week_one_slot(day) if get_story(script.topic) and 2 <= day <= 7
                              else datetime.combine(start + timedelta(days=day - 1), UPLOAD_TIME)).isoformat(),
         "status": "review_required" if live else "offline_draft",
         "script_source": script.source, "fallback_reason": script.fallback_reason, "voice": voice,
@@ -205,23 +252,33 @@ def write_upload_sheet(root: Path) -> None:
     for row in read_completed(root):
         key = (topic_key(row["topic"]), row["mode"])
         prior = latest.get(key)
+        if prior and prior.get("youtube_video_id") and not row.get("youtube_video_id"):
+            continue
         if prior is None or prior["status"] == "offline_draft" or row["status"] != "offline_draft":
             latest[key] = row
     launch = [latest.get((topic_key(story.topic), "shorts")) for story in STORIES]
     queue = queued_days()
-    selected = ([*launch, *(row for (topic, _), row in latest.items() if topic in queue)]
+    selected = ([*launch, *(row for (topic, _), row in latest.items() if topic in queue or consumer_topic(topic)
+                            or row.get("youtube_video_id") or row.get("daily_queue"))]
                 if all(row and row["status"] != "offline_draft" for row in launch) else latest.values())
+    if any(row["script_source"] == "consumer-reviewed" for row in selected):
+        selected = [row for row in selected if row["status"] != "offline_draft"]
     rows = sorted(selected, key=lambda row: (row["scheduled_at_ist"], row["topic"], row["status"]))
-    temp = root / "upload_sheet.partial.csv"
+    temp = root / f".upload-sheet-{uuid4().hex}.tmp"
     data = []
     for row in rows:
         thumbnail = Path(row["metadata_file"]).with_name(THUMBNAIL)
         data.append({**editorial_fields(row["topic"],row["title"]), **row, "tags": ", ".join(row["tags"]),
+                     "description": row.get("youtube_description", row["description"]),
                      THUMBNAIL_COLUMN: thumbnail.as_posix() if (root / thumbnail).is_file() else "",
                      "chapters": "\n".join(row.get("chapters", []))})
-    with temp.open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=(*FIELDS, THUMBNAIL_COLUMN, *EDITORIAL_FIELDS), extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(data)
-    temp.replace(root / "upload_sheet.csv")
+    try:
+        with temp.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=(*FIELDS, THUMBNAIL_COLUMN, *EDITORIAL_FIELDS, *YOUTUBE_FIELDS),
+                                    extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(data)
+        temp.replace(root / "upload_sheet.csv")
+    finally:
+        temp.unlink(missing_ok=True)
     write_dashboard(root, data)

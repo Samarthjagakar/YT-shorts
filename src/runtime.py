@@ -18,6 +18,16 @@ def scene_frames(seconds: float) -> int:
     return round(seconds * FPS)
 
 
+def chapter_timestamp(seconds: int) -> str:
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+
+
+def ffmetadata_text(text: str) -> str:
+    return "".join("\\" + char if char in "\\=;#" else char for char in text)
+
+
 def ffmpeg_path() -> str:
     configured = os.getenv("FFMPEG_BINARY")
     if configured and Path(configured).is_file():
@@ -53,7 +63,7 @@ def ffprobe_path() -> str:
 
 
 def probe_media(path: Path) -> dict:
-    result = subprocess.run([ffprobe_path(), "-v", "error", "-show_streams", "-show_format",
+    result = subprocess.run([ffprobe_path(), "-v", "error", "-show_streams", "-show_format", "-show_chapters",
                              "-of", "json", str(path)], check=True, capture_output=True, text=True)
     if result.stderr.strip():
         raise RuntimeError(f"ffprobe reported errors for {path.name}: {result.stderr.strip()}")

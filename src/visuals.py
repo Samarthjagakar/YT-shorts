@@ -2,33 +2,49 @@
 from __future__ import annotations
 
 import json
+import base64
+import hashlib
+import io
 import math
+import os
 import re
 import subprocess
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Iterator
 
 import numpy as np
+import requests
 from matplotlib.colors import to_rgb
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
+from .consumer_pack import OUTRO_SECONDS, STORIES as CONSUMER_STORIES, TOPIC_QUERIES, consumer_topic
+from .documentary import ROLEX_PHOTO_SEARCHES
 from .logos import logo_path, preload_logos
 from .launch_pack import get_story
 from .launch_visuals import Canvas, opening as launch_opening, payoff as launch_payoff
-from .media_fetcher import fetch_photos
+from .media_fetcher import audit_scene_photos, fetch_photos, fetch_scene_photos
 from .week_two import get_week_two, photo_hook_text
 from .runtime import FPS, atomic_mp4, ffmpeg_path, scene_frames
-from .scriptwriter import EXPLAINER_VISUALS, Scene, VideoScript
+from .scriptwriter import (DOCUMENTARY_VISUALS, EXPLAINER_VISUALS, ILLUSTRATION_STYLE, SHORT_CUTS,
+                           SHORT_FOLLOW_BEAT, SHORT_FOLLOW_OFFSET, SHORT_VISUAL, Scene, ShortCut,
+                           VideoScript, cloudflare_free_plan_confirmed, consumer_script)
 from .story_edits import BUILD_COST, GAP, IPHONE_BEATS, RETAIL_PRICE, REVEALS, reveal_frame
 from .typography import paint_text
 from .week1 import get_battle
-from .voiceover import WordTiming, numeric_word
+from .voiceover import WordTiming, numeric_word, story_reveal_frames
 
 SHORTS_SIZE = (1080, 1920)
 LONG_SIZE = (1920, 1080)
+ILLUSTRATION_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
+ILLUSTRATION_REQUEST_SIZE = (576, 1024)
+ILLUSTRATION_CROP = (1080, 1060)
+ILLUSTRATION_CACHE = Path(__file__).resolve().parents[1] / "assets" / "illustrations"
+LOCAL_STORYBOARDS = Path(__file__).resolve().parents[1] / "assets" / "storyboards"
 WHITE, MUTED, PANEL = "#F4F7FF", "#AFBBD1", "#10192A"
 GOLD = "#FFD565"
 
@@ -778,6 +794,145 @@ class Editorial:
     lead: str | None = None
     total_frames: int = 0
     hook_text: str = ""
+    motion: str = "zoom-in"
+    photo_path: Path | None = None
+    chapter: str = ""
+    price_beat: int = 0
+    loop_opening: Scene | None = None
+
+
+PHOTO_MOTIONS = ("zoom-in", "zoom-out", "pan-left", "pan-right")
+
+
+def _ken_burns(photo: Image.Image, size: tuple[int, int], progress: float, motion: str,
+               *, strength: float = .13) -> Image.Image:
+    w, h = photo.size
+    phase = progress * progress * (3 - 2 * progress)
+    if motion == "zoom-in":
+        scale, center = 1 + strength * phase, .5
+    elif motion == "zoom-out":
+        scale, center = 1 + strength * (1 - phase), .5
+    else:
+        scale, center = 1 + strength * 1.23, 1 - phase if motion == "pan-left" else phase
+    crop_w, crop_h = w / scale, h / scale
+    x, y = (w - crop_w) * center, (h - crop_h) / 2
+    if scale == 1 and photo.size == size:
+        return photo.copy()
+    return photo.resize(size, Image.Resampling.BILINEAR, box=(x, y, min(w, x + crop_w), min(h, y + crop_h)))
+
+
+@lru_cache(maxsize=5)
+def _framed_photo(path: Path, size: tuple[int, int], gain: float = 1) -> Image.Image:
+    with Image.open(path) as source:
+        photo = ImageOps.fit(source.convert("RGB"), size, Image.Resampling.LANCZOS)
+    return ImageEnhance.Brightness(photo).enhance(gain) if gain != 1 else photo
+
+
+@lru_cache(maxsize=3)
+def _documentary_backdrop(path: Path, size: tuple[int, int]) -> Image.Image:
+    thumb = _framed_photo(path, (size[0] // 12, size[1] // 12)).filter(ImageFilter.GaussianBlur(5))
+    return Image.blend(thumb.resize(size, Image.Resampling.BILINEAR), Image.new("RGB", size, "#101622"), .74)
+
+
+@lru_cache(maxsize=4)
+def _evidence_shadow(size: tuple[int, int], angle: int) -> Image.Image:
+    card = Image.new("L", size, 190).rotate(angle, Image.Resampling.BICUBIC, expand=True)
+    shadow = Image.new("L", (card.width + 70, card.height + 70))
+    shadow.paste(card, (35, 35))
+    return shadow.filter(ImageFilter.GaussianBlur(21))
+
+
+@dataclass(frozen=True)
+class DocumentaryLayers:
+    background: Image.Image
+    foreground: Image.Image
+    bar: Image.Image | None
+    bar_origin: tuple[int, int]
+    strength: float
+
+
+def _highlight(size: tuple[int, int], accent: str, glow: bool) -> Image.Image:
+    w, h = size
+    image = Image.new("RGBA", size)
+    if glow:
+        draw = ImageDraw.Draw(image)
+        for inset, opacity in ((0, 30), (5, 64), (9, 110), (12, 255)):
+            draw.rounded_rectangle((inset, inset, w - 1 - inset, h - 1 - inset),
+                                   radius=16 - inset, fill=(*_rgb(accent), opacity))
+    else:
+        image.paste(accent, (0, 0, w, h))
+    return image
+
+
+def _documentary_layers(stage: Stage, scene: Scene, look: Editorial) -> DocumentaryLayers:
+    w, h = stage.width, stage.height
+    left, right = stage.left, stage.right
+    title = scene.chart_data["title"]
+    path = look.photo_path
+    foreground = Image.new("RGBA", (w, h))
+    draw = ImageDraw.Draw(foreground)
+    bar, origin, strength = None, (0, 0), 0
+    if look.kind == "documentary_photo" and path:
+        image = _framed_photo(path, (w, h))
+        strength = .13
+        draw.rectangle((0, 0, w, round(h * .38)), fill=(6, 13, 22, 157))
+        draw.rectangle((0, round(h * .75), w, h), fill=(5, 11, 19, 195))
+        paint_text(draw, (left, round(h * .14), right, round(h * .31)), title, 106, WHITE, lines=2)
+        photo_caption = (left, round(h * .77), right, round(h * .82))
+    elif look.kind == "evidence_card" and path:
+        image = _documentary_backdrop(path, (w, h)).copy()
+        portrait = h > w
+        width, height = (round(w * .70), round(h * .30)) if portrait else (round(w * .53), round(h * .54))
+        border, angle = 10, -3
+        frame = _framed_photo(path, (width, height))
+        paper = Image.new("RGBA", (width + 2 * border, height + 2 * border), "#EAE6D9")
+        paper.paste(frame, (border, border))
+        card = paper.rotate(angle, Image.Resampling.BICUBIC, expand=True)
+        x = left + (right - left - card.width) // 2 if portrait else left + 13
+        y = round(h * (.13 if portrait else .17))
+        shadow = _evidence_shadow(paper.size, angle)
+        image.paste((2, 5, 10), (x - 35 + 15, y - 35 + 20), shadow)
+        image.paste(card, (x, y), card.getchannel("A"))
+        strength = .05
+        label_left = left if portrait else x + card.width + 39
+        top, bottom = (.49, .63) if portrait else (.29, .60)
+        paint_text(draw, (label_left, round(h * top), right, round(h * bottom)), title, 96, WHITE, lines=2)
+        line_y = round(h * (.65 if portrait else .63))
+        bar = _highlight((round((right - label_left) * .83), 33), look.accent, True)
+        origin = label_left, line_y - 12
+        photo_caption = (left, round(h * (.69 if portrait else .78)), right, round(h * (.738 if portrait else .84)))
+    else:
+        image = _spotlight((w, h), "#284E4B", "#233950")
+        y = round(h * .40)
+        bar = _highlight((right - left, 6), look.accent, False)
+        origin = left, y
+        paint_text(draw, (left, round(h * .44), right, round(h * .65)), title, 124, WHITE, lines=2)
+        photo_caption = (left, round(h * .71), right, round(h * .76))
+    paint_text(draw, (left, round(h * .055), right, round(h * .10)), look.chapter.upper(), 38, look.accent, lines=1)
+    paint_text(draw, photo_caption, look.source, 34, "#E0E9F1", lines=2)
+    return DocumentaryLayers(image, foreground, bar, origin, strength)
+
+
+def _bar_frame(bar: Image.Image, progress: float) -> Image.Image:
+    width = round(bar.width * _ease(progress * 4))
+    if width == bar.width:
+        return bar
+    frame = Image.new("RGBA", bar.size)
+    if width:
+        frame.paste(bar.crop((0, 0, width, bar.height)))
+    return frame
+
+
+def _documentary_frame(stage: Stage, scene: Scene, look: Editorial, progress: float) -> Image.Image:
+    layers = _documentary_layers(stage, scene, look)
+    size = layers.background.size
+    image = (_ken_burns(layers.background, size, progress, look.motion, strength=layers.strength)
+             if layers.strength else layers.background.copy())
+    image.paste(layers.foreground, (0, 0), layers.foreground.getchannel("A"))
+    if layers.bar:
+        glow = _bar_frame(layers.bar, progress)
+        image.paste(glow, layers.bar_origin, glow.getchannel("A"))
+    return image
 
 
 # Each entry is a narrative beat and one or two independently framed shots.
@@ -1034,12 +1189,460 @@ def _kinetic_hook(stage: Stage, look: Editorial, brand: Brand, seconds: float) -
     return image
 
 
+def _glass(image: Image.Image, box: tuple[int, int, int, int], radius: int,
+           tint: tuple[int, int, int, int], outline: tuple[int, int, int, int]) -> None:
+    pane = image.crop(box).filter(ImageFilter.GaussianBlur(14))
+    ImageDraw.Draw(pane, "RGBA").rectangle((0, 0, *pane.size), fill=tint)
+    mask = Image.new("L", pane.size)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, pane.width - 1, pane.height - 1), radius, fill=255)
+    image.paste(pane, box[:2], mask)
+    ImageDraw.Draw(image, "RGBA").rounded_rectangle(box, radius, outline=outline, width=2)
+
+
+def _subscribe_badge(image: Image.Image, stage: Stage, elapsed: float, label: str = "Subscribe") -> None:
+    opacity = _ease((elapsed + 1 / FPS) / .28)
+    left, right = stage.left + 36, stage.right - 36
+    top = stage.y(.546) + round(28 * (1 - opacity))
+    bottom = top + 108
+    box = (left, top, right, bottom)
+    layer = image.crop(box)
+    _glass(layer, (0, 0, layer.width, layer.height), 48, (35, 57, 73, 166), (178, 232, 227, 182))
+    draw = ImageDraw.Draw(layer)
+    draw.polygon(((39, 37), (39, 71), (67, 54)), fill="#9CEEDB")
+    paint_text(draw, (92, 15, layer.width - 240, 93), "@MetricFlowHQ", 49, WHITE, lines=1)
+    draw.rounded_rectangle((layer.width - 229, 14, layer.width - 16, 94), 35, fill="#9CEEDB")
+    paint_text(draw, (layer.width - 220, 17, layer.width - 25, 90), label, 47, "#10242F", lines=1, center=True)
+    image.paste(Image.blend(image.crop(box), layer, opacity), box[:2])
+
+
+def _consumer_frame(stage: Stage, scene: Scene, look: Editorial, progress: float, overall: float) -> Image.Image:
+    photo = look.photos[0] if look.photos else None
+    opening = look.kind == "consumer_opening"
+    accent = look.accent
+    data = scene.chart_data
+    left, right = stage.left, stage.right
+    w, h = stage.width, stage.height
+    y = stage.y
+    settle = _ease(progress * 4)
+    if opening and look.photo_path:
+        image = _ken_burns(_framed_photo(look.photo_path, (w, h), 1.15), (w, h), progress, look.motion)
+    elif opening and photo:
+        image = _photo_window(photo, (w, h), _ease(progress * 1.8))
+    else:
+        image = _consumer_background((w, h)).copy()
+    draw = ImageDraw.Draw(image, "RGBA")
+    draw.rounded_rectangle((left, y(.044), right, y(.102)), 30, fill=(12, 23, 37, 224),
+                           outline=(194, 230, 240, 95), width=2)
+    paint_text(draw, (left + 25, y(.046), right - 25, y(.099)), data["brand"], 62, WHITE, lines=1)
+
+    if opening:
+        box = (left, y(.348), right, y(.624))
+        _glass(image, box, 44, (9, 20, 32, 186), (232, 248, 252, 130))
+        paint_text(draw, (left + 28, y(.357), right - 28, y(.505)), data["stat"], 202, accent, lines=1, center=True)
+        paint_text(draw, (left + 28, y(.507), right - 28, y(.605)), data["label"], 76, WHITE, lines=2, center=True)
+    else:
+        photo_bottom = y(.415)
+        if look.photo_path or photo:
+            box = (left, y(.127), right, photo_bottom)
+            size = (right - left, photo_bottom - box[1])
+            if look.photo_path:
+                # Fit at a fixed size to cache one crop even while the stage drifts.
+                framing = (round(w * .77), round(h * .285))
+                crop = _ken_burns(_framed_photo(look.photo_path, framing, 1.07), size, progress, look.motion)
+            else:
+                crop = _photo_window(photo, size, _ease(progress))
+            image.paste(crop, box[:2])
+            box = (left, photo_bottom - 45, right, y(.626))
+            _glass(image, box, 34, (18, 39, 52, 180), (188, 235, 237, 113))
+            top, bottom = y(.416), y(.53)
+            label_top, label_bottom = y(.528), y(.608)
+        else:
+            box = (left, y(.169), right, y(.638))
+            _glass(image, box, 44, (21, 41, 55, 152), (188, 235, 237, 104))
+            shift = round(24 * (1 - settle))
+            top, bottom = y(.25) + shift, y(.42) + shift
+            label_top, label_bottom = y(.424), y(.523)
+            if match := re.fullmatch(r"(\d+(?:\.\d+)?)%", data["stat"]):
+                track_left, track_right = left + 65, right - 65
+                percent = min(100, float(match[1]))
+                draw.rounded_rectangle((track_left, y(.557), track_right, y(.574)), 12, fill="#294553")
+                edge = track_left + round((track_right - track_left) * percent * settle / 100)
+                if edge > track_left:
+                    draw.rounded_rectangle((track_left, y(.557), edge, y(.574)), 12, fill=accent)
+        paint_text(draw, (left + 26, top, right - 26, bottom), data["stat"], 137, accent, lines=1, center=True)
+        paint_text(draw, (left + 25, label_top, right - 25, label_bottom),
+                   data["label"], 68, WHITE, lines=2, center=True)
+
+    track = y(.024)
+    draw.line((left, track, right, track), fill=(240, 251, 255, 102), width=4)
+    if overall > 0:
+        draw.line((left, track, left + round((right - left) * overall), track), fill=accent, width=4)
+    if look.kind == "consumer_close":
+        intervals = scene_frames(scene.duration_seconds) - 1
+        remaining = (intervals - round(progress * intervals)) / FPS
+        if remaining < OUTRO_SECONDS:
+            label = "Full story" if scene.narration.startswith("Watch the full story") else "Subscribe"
+            _subscribe_badge(image, stage, OUTRO_SECONDS - remaining, label)
+    return image
+
+
+@lru_cache(maxsize=2)
+def _consumer_background(size: tuple[int, int]) -> Image.Image:
+    return _spotlight(size, "#267264", "#265880")
+
+
+def _illustration_prompt(action: str) -> str:
+    direction = action.rstrip(".") if ILLUSTRATION_STYLE in action else f"{action.rstrip('.')}. {ILLUSTRATION_STYLE}"
+    return (f"{direction}. Film still with stable character design, angular layered shapes, "
+            "deep midnight navy and teal with brass and rust accents. Compose the face, hands and hero prop "
+            "within the central 65 percent and above the lower third. Native 9:16 vertical composition, "
+            "with picture details extending to every edge. Dramatic industrial or retail environment. "
+            "No logos, letters, numerals, typography, watermarks or borders.")
+
+
+def _flux_image(prompt: str, account: str, token: str) -> Image.Image:
+    width, height = ILLUSTRATION_REQUEST_SIZE
+    response = requests.post(f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{ILLUSTRATION_MODEL}",
+                             headers={"Authorization": f"Bearer {token}"},
+                             files={"prompt": (None, prompt), "width": (None, str(width)),
+                                    "height": (None, str(height))}, timeout=(10, 45))
+    response.raise_for_status()
+    encoded = response.json()["result"]["image"]
+    with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as source:
+        if min(source.size) < 256 or max(source.size) > 4096:
+            raise ValueError("Unexpected FLUX image dimensions")
+        return source.convert("RGB")
+
+
+def _procedural_illustration(action: str, index: int) -> Image.Image:
+    """Draw a consistent recurring character and vary the pose, set and hero prop."""
+    width, height = ILLUSTRATION_CROP
+    colors = (("#153D49", "#4F302D"), ("#1E4661", "#18453F"), ("#1D4C47", "#604733"),
+              ("#35304C", "#294755"), ("#36314E", "#652F3A"), ("#643C40", "#285057"),
+              ("#2F4A39", "#72532C"), ("#153D49", "#4F302D"))
+    left, right = colors[index]
+    image = _spotlight((width, height), left, right).copy()
+    draw = ImageDraw.Draw(image)
+    brass, rim, dark, skin = "#DAA453", "#79D6D0", "#0A1826", "#D28D65"
+    x = (490, 660, 392, 590, 330, 690, 398, 490)[index]
+    draw.polygon(((x-130, 0), (x+125, 0), (width, 866), (70, 866)), fill="#1C3944")
+    if index in (2, 3):
+        for step in range(5):
+            offset = step * 205
+            draw.line((offset, 52, offset + 290, 845), fill="#415E62", width=18)
+            draw.line((offset + 20, 52, offset + 310, 845), fill="#13262E", width=7)
+    else:
+        for column in range(42, width, 160):
+            draw.rectangle((column, 150, column + 68, 666), fill="#182733", outline="#2C4952", width=4)
+            for row in range(250, 635, 92):
+                draw.line((column + 8, row, column + 61, row), fill="#41636B", width=4)
+    draw.ellipse((x - 243, 125, x + 243, 611), fill="#1B4C53", outline="#559391", width=5)
+    draw.polygon(((x-159, 492), (x-225, 572), (x-275, 850), (x+270, 850), (x+193, 568),
+                  (x+140, 497)), fill="#173644", outline=rim, width=7)
+    draw.polygon(((x-116, 490), (x-62, 600), (x+12, 695), (x+96, 492), (x+15, 551)), fill="#243142")
+    draw.polygon(((x-68, 445), (x+64, 432), (x+77, 526), (x+5, 574), (x-58, 523)), fill="#915B48")
+    draw.ellipse((x-101, 258, x+100, 490), fill=skin, outline="#FFCF92", width=5)
+    draw.polygon(((x-94, 397), (x-114, 308), (x-74, 238), (x+13, 215),
+                  (x+96, 244), (x+111, 316), (x+30, 290), (x-52, 311), (x-73, 386)), fill=dark)
+    draw.polygon(((x+28, 311), (x+68, 332), (x+98, 396), (x+76, 451), (x+32, 478)), fill="#AF6951")
+    draw.line((x-40, 352, x-12, 347), fill=dark, width=7)
+    draw.line((x+46, 354, x+72, 360), fill=dark, width=7)
+    draw.line((x+18, 427, x+55, 432), fill="#753E34", width=5)
+    grip = x + (160 if index % 2 else -150)
+    hand_height = (580, 415, 695, 602, 650, 655, 710, 580)[index]
+    draw.line((x + 160 if index % 2 else x - 160, 590, grip, hand_height + 75), fill="#2B575F", width=78)
+    draw.line((grip - 40, hand_height + 60, grip + 38, hand_height + 62), fill="#A45242", width=37)
+    draw.rounded_rectangle((grip-39, hand_height-29, grip+47, hand_height+54), 26, fill=skin, outline=brass, width=4)
+    draw.polygon(((0, 805), (width, 765), (width, height), (0, height)), fill=dark)
+    draw.line((0, 804, width, 765), fill="#57958E", width=6)
+    action = action.casefold()
+    if index == 1:
+        draw.polygon(((78, 444), (414, 415), (480, 748), (97, 799)), fill="#234457", outline=rim, width=9)
+        for slot in range(3):
+            base = 118 + slot * 98
+            draw.ellipse((base, 699-slot*11, base+74, 732-slot*11), fill="#122838", outline="#5E838B", width=4)
+        draw.line((119, 495, 183, 753), fill="#72A9B4", width=10)
+    elif index == 2:
+        draw.polygon(((57, 665), (822, 497), (1037, 669), (146, 887)), fill="#567979", outline=rim, width=6)
+        draw.polygon(((57, 665), (146, 887), (148, 927), (57, 714)), fill="#274651")
+        for gear in range(5):
+            cx, cy = 183 + gear * 151, 748 - gear * 39
+            draw.ellipse((cx-41, cy-28, cx+41, cy+27), fill="#6C543C", outline="#EDC276", width=7)
+            draw.ellipse((cx-18, cy-11, cx+18, cy+10), fill="#294654")
+    elif index == 4:
+        draw.polygon(((497, 500), (910, 617), (876, 845), (471, 703)), fill="#58384B", outline="#E5A483", width=9)
+        for slot in range(3):
+            cx, cy = 540 + slot * 112, 602 + slot * 28
+            draw.rounded_rectangle((cx, cy, cx+63, cy+93), 22, fill="#271D32", outline="#915967", width=4)
+    elif index == 5:
+        draw.polygon(((7, 417), (100, 372), (207, 472), (244, 664), (369, 744), (325, 840), (56, 726)),
+                     fill="#974F48", outline="#E9A784", width=8)
+        draw.rounded_rectangle((314, 731, 477, 808), 29, fill="#CE8B62", outline=brass, width=5)
+    if "watch" in action or "gear" in action:
+        size = 93 if "macro" in action else 61
+        if "macro" in action:
+            grip, hand_height, size = 540, 493, 206
+            draw.ellipse((126, 98, 954, 926), fill="#233346", outline="#A98660", width=15)
+            for cx, cy, radius in ((294, 250, 102), (806, 698, 114), (243, 765, 88), (822, 271, 65)):
+                points = [(cx + math.cos(math.tau * tooth / 32) * (radius + 11 * (tooth % 2)),
+                           cy + math.sin(math.tau * tooth / 32) * (radius + 11 * (tooth % 2))) for tooth in range(32)]
+                draw.polygon(points, fill="#735649", outline="#E1B37E", width=4)
+                draw.ellipse((cx-radius*.56, cy-radius*.56, cx+radius*.56, cy+radius*.56),
+                             fill="#212E3F", outline="#DBA873", width=5)
+        draw.rounded_rectangle((grip-size//2, hand_height-size*2, grip+size//2, hand_height+size*2),
+                               25, fill="#A86836", outline=brass, width=6)
+        draw.ellipse((grip-size, hand_height-size, grip+size, hand_height+size),
+                     fill="#0B2630", outline="#FFE1A1", width=max(8, size//8))
+        for tick in range(12):
+            angle = math.tau * tick / 12
+            draw.line(tuple((grip + math.sin(angle)*radius, hand_height + math.cos(angle)*radius)
+                            for radius in (size*.70, size*.83)), fill=brass, width=4)
+        draw.line((grip-size*.30, hand_height-size*.42, grip, hand_height, grip+size*.28, hand_height-size*.42),
+                  fill="#FFF0B8", width=max(5, size//14))
+    else:
+        draw.polygon(((grip-58, hand_height-38), (grip+52, hand_height-55), (grip+74, hand_height+24),
+                      (grip-47, hand_height+42)), fill="#AD794B", outline="#EDBF77", width=5)
+    for stack, amount in enumerate((9, 17, 23) if index == 6 else (3, 6, 10) if "coin" in action else (1, 2, 3)):
+        coin_x = 168 + stack * 106 if index % 2 else 665 + stack * 108
+        for layer in range(amount):
+            top = 806 - layer * 12
+            draw.ellipse((coin_x, top, coin_x+74, top+20), fill="#A96E31", outline=brass, width=3)
+    return image
+
+
+def _story_artwork(script: VideoScript, *, network: bool) -> tuple[list[Image.Image], list[dict]]:
+    account, token = (os.getenv(key, "").strip() for key in ("CF_ACCOUNT_ID", "CF_API_TOKEN"))
+    reason = (None if network and cloudflare_free_plan_confirmed() and account and token
+              else "offline render" if not network else "Workers Free plan or credentials unavailable")
+    images, records = [], []
+    for i, shot in enumerate(script.storyboard):
+        prompt = _illustration_prompt(shot.illustration_prompt)
+        cache_key = hashlib.sha256(f"{ILLUSTRATION_MODEL}:{ILLUSTRATION_REQUEST_SIZE}:{prompt}".encode()).hexdigest()
+        cache = ILLUSTRATION_CACHE / f"{cache_key}.jpg"
+        image = None
+        provider = "procedural"
+        if network and cache.is_file():
+            try:
+                with Image.open(cache) as existing:
+                    image = existing.convert("RGB")
+                provider = ILLUSTRATION_MODEL
+            except OSError:
+                pass
+        if image is None and reason is None:
+            try:
+                image = _flux_image(prompt, account, token)
+                provider = ILLUSTRATION_MODEL
+                ILLUSTRATION_CACHE.mkdir(parents=True, exist_ok=True)
+                with NamedTemporaryFile(dir=ILLUSTRATION_CACHE, delete=False, suffix=".jpg") as stage:
+                    staging = Path(stage.name)
+                    try:
+                        image.save(stage, format="JPEG", quality=95)
+                    except BaseException:
+                        stage.close()
+                        staging.unlink(missing_ok=True)
+                        raise
+                try:
+                    staging.replace(cache)
+                finally:
+                    staging.unlink(missing_ok=True)
+            except (requests.RequestException, OSError, ValueError, TypeError, KeyError) as exc:
+                status = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
+                reason = f"Cloudflare HTTP {status}" if status is not None else type(exc).__name__
+        if image is None:
+            image = _procedural_illustration(shot.illustration_prompt, i)
+        images.append(ImageOps.fit(image, SHORTS_SIZE, Image.Resampling.LANCZOS))
+        records.append({"illustration_prompt": prompt, "provider": provider,
+                        "fallback_reason": reason if provider == "procedural" else None})
+    return images, records
+
+
+def _local_story_art(script: VideoScript) -> tuple[list[Image.Image], list[dict]] | None:
+    topic = script.topic.casefold()
+    if "rolex" in topic and "fewer watches" in topic:
+        name, framing = "rolex", (.55, .50, .50, .50, .54, .75, .37, .52)
+    elif "starbucks" in topic and "latte" in topic and re.search(r"\$7\b", topic):
+        name, framing = "starbucks", (.54, .50, .52, .50, .56, .70, .54, .64)
+    elif "ferrari" in topic and "celebrities" in topic:
+        name, framing = "ferrari-f80", (.48, .5, .5, .50, .50, .5, .5, .50)
+    else:
+        return None
+    paths = [LOCAL_STORYBOARDS / name / f"shot-{index + 1:02d}.jpg" for index in range(len(script.storyboard))]
+    if not all(path.is_file() for path in paths):
+        return None
+    images, records = [], []
+    for shot, path, center in zip(script.storyboard, paths, framing, strict=True):
+        with Image.open(path) as image:
+            images.append(ImageOps.fit(image.convert("RGB"), SHORTS_SIZE, Image.Resampling.LANCZOS,
+                                       centering=(center, .5)))
+        records.append({"illustration_prompt": shot.illustration_prompt, "provider": "local-editorial",
+                        "asset": f"assets/storyboards/{name}/{path.name}", "fallback_reason": None})
+    return images, records
+
+
+def _short_vignette() -> Image.Image:
+    width, height = SHORTS_SIZE
+    progress = np.clip((np.arange(height) - 1150) / (height - 1 - 1150), 0, 1)
+    alpha = progress * progress * (3 - 2 * progress) * .75
+    return Image.fromarray(np.uint8(np.rint(alpha * 255)).reshape(-1, 1)).resize((width, height))
+
+
+def _story_frame(script: VideoScript, beat: int, local: int, absolute: int, images: list[Image.Image],
+                 cuts: list[int], reveals: list[tuple[int, int]], vignette: Image.Image,
+                 black: Image.Image, particles: list[tuple], opening: Image.Image | None) -> Image.Image:
+    index = bisect_right(cuts, absolute) - 1
+    elapsed = absolute - cuts[index]
+    phase = elapsed / (cuts[index + 1] - cuts[index])
+    # An eased camera reversal inside each shot preserves the 2.5-second interrupt cadence.
+    sweep = (1 - math.cos(math.tau * phase)) / 2
+    motion = PHOTO_MOTIONS[index % len(PHOTO_MOTIONS)]
+    if index == 0:
+        art = _ken_burns(images[0], SHORTS_SIZE, min(1, elapsed / (FPS * .28)), "zoom-in", strength=.15)
+    else:
+        art = _ken_burns(images[index], SHORTS_SIZE, sweep, motion, strength=.13)
+    if index > 1 and elapsed < 6:
+        blend = _ease((elapsed + 1) / 6)
+        outgoing = _ken_burns(images[index - 1], SHORTS_SIZE, .88, "pan-right", strength=.15)
+        art = Image.blend(outgoing, art, blend)
+
+    stage = Stage(*SHORTS_SIZE)
+    image = Image.composite(black, art, vignette)
+    draw = ImageDraw.Draw(image, "RGBA")
+    seconds = absolute / FPS
+    for x, y, radius, speed, drift in particles:
+        y = 110 + (y - seconds * speed) % 850
+        x += 32 * math.sin(seconds * .83 + drift)
+        alpha = round(43 + 25 * math.sin(seconds * 1.7 + drift))
+        bounds = (x-radius, y-radius*.58, x+radius, y+radius*.58)
+        draw.ellipse(bounds, fill=(255, 220, 133, alpha//2), outline=(255, 222, 146, alpha), width=1)
+    scene = script.scenes[beat]
+    chart = scene.chart_data
+    left, right, y = stage.left, stage.right, stage.y
+    active = next(((onset, slot) for onset, slot in reversed(reveals) if onset <= absolute), None)
+    if active:
+        onset, slot = active
+        callout = chart["callouts"][slot]
+        enter = _ease((absolute - onset + 1) / 8)
+        lift = round(15 * (1 - enter))
+        gold = _mix((162, 124, 73), (255, 223, 159), enter)
+        paint_text(draw, (left, y(.595)+lift, right, y(.638)+lift),
+                   callout["amount"], 126, gold, lines=1, center=True)
+        paint_text(draw, (left, y(.643)+lift, right, y(.671)+lift),
+                   callout["label"].upper(), 48, "#F9F3E5", lines=1, center=True)
+        paint_text(draw, (left, y(.680), right, y(.700)), chart["source_note"], 34, "#FFFFFF", center=True)
+    follow = local - scene_frames(SHORT_FOLLOW_OFFSET)
+    if beat == SHORT_FOLLOW_BEAT and 0 <= follow < FPS:
+        paint_text(draw, (left, y(.792), right, y(.823)), "Follow @MetricFlowHQ", 40, "#E3DAC8",
+                   lines=1, center=True)
+    if opening is not None and absolute >= cuts[-1] - 28:
+        image = Image.blend(image, opening, _ease((absolute - (cuts[-1] - 28)) / 27))
+    return image
+
+
+def _render_storyboard(script: VideoScript, directory: Path, network: bool,
+                       words: list[WordTiming] | None) -> list[Path]:
+    local_art = _local_story_art(script)
+    if local_art is not None and not (network and cloudflare_free_plan_confirmed()):
+        images, records = local_art
+    else:
+        images, records = _story_artwork(script, network=network)
+        if local_art is not None:
+            local_images, local_records = local_art
+            for index, record in enumerate(records):
+                if record["provider"] == "procedural":
+                    images[index] = local_images[index]
+                    records[index] = dict(local_records[index], fallback_reason=record["fallback_reason"])
+    cuts = script.storyboard_frames
+    reveals = story_reveal_frames(script, words)
+    images[0] = ImageEnhance.Contrast(ImageEnhance.Brightness(images[0]).enhance(1.22)).enhance(1.10)
+    vignette = _short_vignette()
+    black = Image.new("RGB", SHORTS_SIZE)
+    rng = np.random.default_rng(2411)
+    particles = [(rng.uniform(80, 1010), rng.uniform(0, 850), rng.choice([2, 3, 5]),
+                  rng.uniform(22, 64), rng.uniform(0, math.tau)) for _ in range(10)]
+    opening = _story_frame(script, 0, 0, 0, images, cuts, reveals[0], vignette, black, particles, None)
+    clips, start = [], 0
+    for beat, scene in enumerate(script.scenes):
+        count = scene_frames(scene.duration_seconds)
+        frames = (_story_frame(script, beat, frame, start + frame, images, cuts, reveals[beat],
+                               vignette, black, particles, opening).tobytes()
+                  for frame in range(count))
+        clips.append(render_scene(scene, directory / f"scene_{beat:02d}.mp4", source_frames=frames))
+        start += count
+    (directory / "visual_plan.json").write_text(json.dumps({
+        "logos": {}, "photo_credits": [], "pattern_interrupt_frames": cuts[:-1],
+        "camera_reversal_frames": [(a + b) // 2 for a, b in zip(cuts, cuts[1:])],
+        "callout_reveal_frames": [[frame, script.scenes[index].chart_data["callouts"][slot]["amount"]]
+                                  for index, events in enumerate(reveals) for frame, slot in events],
+        "storyboard": [dict(record, start_frame=begin, frames=end-begin)
+                       for record, begin, end in zip(records, cuts[:-1], cuts[1:], strict=True)],
+    }, indent=2), encoding="utf-8")
+    return clips
+
+
+def _price_card(stage: Stage, scene: Scene, cut: ShortCut, alternate: bool, elapsed: float) -> Image.Image:
+    chart = scene.chart_data
+    accent = "#FFD565" if alternate else "#9CEEDB"
+    backdrop = ("#604225", "#233D52") if alternate else ("#1D5754", "#244169")
+    image = _spotlight((stage.width, stage.height), *backdrop).copy()
+    draw = ImageDraw.Draw(image)
+    left, right, y = stage.left, stage.right, stage.y
+    draw.rounded_rectangle((left, y(.083), right, y(.489)), 48, fill="#0B1725", outline=accent, width=3)
+    draw.rounded_rectangle((left + 32, y(.11), left + 122, y(.117)), 6, fill=accent)
+    inset_left, inset_right = left + 32, right - 32
+    headline = (inset_left, y(.134), inset_right, y(.237))
+    if cut.callout is None:
+        paint_text(draw, (inset_left, y(.17), inset_right, y(.401)), chart["title"], 112, "#F7FAFF", center=True)
+    else:
+        callout = chart["callouts"][cut.callout]
+        paint_text(draw, headline, chart["title"], 74, "#F7FAFF", center=True)
+        phase = min(1, elapsed / .30)
+        scale = 1 + .15 * math.sin(math.pi * phase) * (1 - phase) if cut.pop else 1
+        paint_text(draw, (inset_left, y(.24), inset_right, y(.388)),
+                   callout["amount"], round(192 * scale), accent, lines=1, center=True)
+        paint_text(draw, (inset_left, y(.394), inset_right, y(.475)),
+                   callout["label"], 70, "#F7FAFF", center=True)
+    paint_text(draw, (left, y(.647), right, y(.734)), chart["source_note"], 64, "#D6E3EB", center=True)
+    return image
+
+
+def _price_frame(stage: Stage, scene: Scene, look: Editorial, frame: int) -> Image.Image:
+    cuts = SHORT_CUTS[look.price_beat]
+    cut_index = bisect_right([scene_frames(cut.seconds) for cut in cuts], frame) - 1
+    cut = cuts[cut_index]
+    elapsed = (frame - scene_frames(cut.seconds)) / FPS
+    if cut.reprise:
+        assert look.loop_opening is not None
+        opening = _price_card(stage, look.loop_opening, SHORT_CUTS[0][0], False, 0)
+        if elapsed >= .22:
+            return opening
+        payoff = _price_card(stage, scene, cuts[cut_index - 1], False, 1)
+        return Image.blend(payoff, opening, _ease(elapsed / .22))
+
+    image = _price_card(stage, scene, cut, (look.price_beat + cut_index) % 2 == 1, elapsed)
+    follow = frame - scene_frames(SHORT_FOLLOW_OFFSET)
+    if look.price_beat == SHORT_FOLLOW_BEAT and 0 <= follow < FPS:
+        draw = ImageDraw.Draw(image)
+        left, right = stage.center - 360, stage.center + 360
+        top, bottom = stage.y(.594), stage.y(.648)
+        draw.rounded_rectangle((left, top, right, bottom), 44, fill="#1B3540", outline="#9CEEDB", width=2)
+        paint_text(draw, (left + 24, top, right - 24, bottom), "Follow @MetricFlowHQ",
+                   62, "#F7FAFF", lines=1, center=True)
+    return image
+
+
 def render_frame(scene: Scene, size: tuple[int, int], progress: float, clock: float = 0,
                  brands: tuple[Brand, Brand] | None = None,
                  history: dict[tuple[str, str], list[float]] | None = None,
                  opening: bool = False, *, beat: VisualBeat | None = None,
                  overall: float = 0, look: Editorial | None = None) -> Image.Image:
     stage = Stage(*size, clock)
+    if look and scene.visual_type == SHORT_VISUAL:
+        return _price_frame(Stage(*size), scene, look, round(progress * (scene_frames(scene.duration_seconds) - 1)))
+    if look and scene.visual_type == "consumer_price":
+        return _consumer_frame(stage, scene, look, progress, overall)
+    if scene.visual_type in DOCUMENTARY_VISUALS:
+        return _documentary_frame(Stage(*size), scene, look or Editorial(
+            "documentary_graphic", "#EACE84", scene.chart_data["source_note"]), progress)
     explainer = scene.visual_type in EXPLAINER_VISUALS
     if explainer:
         subjects = tuple(_brand(label, i % 2) for i, label in enumerate(scene.chart_data["brands"]))
@@ -1130,14 +1733,60 @@ def _frames(scene: Scene, size: tuple[int, int], start_frame: int,
         yield image.tobytes()
 
 
+def _render_documentary_scene(scene: Scene, path: Path, size: tuple[int, int], look: Editorial,
+                              frame_limit: int | None) -> Path:
+    layers = _documentary_layers(Stage(*size), scene, look)
+    w, h = size
+    frames = scene_frames(scene.duration_seconds)
+    count = min(frame_limit, frames) if frame_limit is not None else frames
+    if layers.strength:
+        progress = f"on/{max(1, frames - 1)}"
+        eased = f"({progress})*({progress})*(3-2*({progress}))"
+        center = ".5"
+        if look.motion == "zoom-in":
+            zoom = f"1+{layers.strength}*({eased})"
+        elif look.motion == "zoom-out":
+            zoom = f"1+{layers.strength}*(1-({eased}))"
+        else:
+            zoom = str(1 + layers.strength * 1.23)
+            center = f"1-({eased})" if look.motion == "pan-left" else eased
+        animate = (f"scale={2*w}:{2*h}:flags=bicubic,zoompan=z='{zoom}':x='(iw-iw/zoom)*({center})':"
+                   f"y='(ih-ih/zoom)/2':d={count}:s={w}x{h}:fps={FPS}")
+    else:
+        animate = f"tpad=stop_mode=clone:stop={count - 1}"
+    with TemporaryDirectory(prefix="plate-", dir=path.parent) as temp:
+        base, text = Path(temp) / "photo.png", Path(temp) / "type.png"
+        layers.background.save(base, compress_level=1)
+        layers.foreground.save(text, compress_level=1)
+        inputs = ["-framerate", str(FPS), "-i", str(base), "-framerate", str(FPS), "-i", str(text)]
+        graph = f"[0:v]{animate}[plate];[plate][1:v]overlay"
+        raw_bar = None
+        if layers.bar:
+            bar = layers.bar
+            inputs.extend(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{bar.width}x{bar.height}",
+                           "-framerate", str(FPS), "-i", "-"])
+            x, y = layers.bar_origin
+            graph += f"[type];[type][2:v]overlay=x={x}:y={y}"
+            raw_bar = b"".join(_bar_frame(bar, i / max(1, frames - 1)).tobytes() for i in range(count))
+        command = [ffmpeg_path(), "-y", "-loglevel", "error", "-filter_complex_threads", "2", *inputs,
+                   "-filter_complex", graph, "-frames:v", str(count), "-an", "-c:v", "libx264",
+                   "-preset", "ultrafast", "-threads", "3", "-crf", "18", "-pix_fmt", "yuv420p",
+                   "-movflags", "+faststart"]
+        with atomic_mp4(path) as staging:
+            subprocess.run([*command, str(staging)], input=raw_bar, check=True)
+    return path
+
+
 def render_scene(scene: Scene, path: Path, mode: str = "shorts", *, start_frame: int = 0,
                  brands: tuple[Brand, Brand] | None = None,
                  history: dict[tuple[str, str], list[float]] | None = None,
                  beat: VisualBeat | None = None, total_frames: int | None = None,
                  look: Editorial | None = None, previous: Image.Image | None = None,
-                 frame_limit: int | None = None) -> Path:
+                 frame_limit: int | None = None, source_frames: Iterator[bytes] | None = None) -> Path:
     size = SHORTS_SIZE if mode == "shorts" else LONG_SIZE
     path.parent.mkdir(parents=True, exist_ok=True)
+    if scene.visual_type in DOCUMENTARY_VISUALS and look:
+        return _render_documentary_scene(scene, path, size, look, frame_limit)
     command = [ffmpeg_path(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
                "-s", f"{size[0]}x{size[1]}", "-framerate", str(FPS), "-i", "-", "-an", "-c:v", "libx264",
                "-preset", "ultrafast", "-threads", "3", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
@@ -1146,8 +1795,9 @@ def render_scene(scene: Scene, path: Path, mode: str = "shorts", *, start_frame:
             try:
                 assert process.stdin is not None
                 total = total_frames or scene_frames(scene.duration_seconds)
-                for frame in _frames(scene, size, start_frame, brands, history or {}, beat, total, look, previous,
-                                     frame_limit):
+                frames = source_frames if source_frames is not None else _frames(
+                    scene, size, start_frame, brands, history or {}, beat, total, look, previous, frame_limit)
+                for frame in frames:
                     process.stdin.write(frame)
                 process.stdin.close()
             except BaseException:
@@ -1167,8 +1817,107 @@ class SceneShot:
     history: dict[tuple[str, str], list[float]]
 
 
+def _plan_documentary(script: VideoScript, network: bool) -> tuple[tuple[Brand, Brand], list[SceneShot], dict]:
+    queries = {index: scene.image_query for index, scene in enumerate(script.scenes)
+               if scene.visual_type != "documentary_graphic"}
+    photos = fetch_scene_photos(queries, network=network,
+                                fallbacks={index: ROLEX_PHOTO_SEARCHES.get(query, "") for index, query in queries.items()})
+    credits = [credit for _, credit in photos.values()]
+    audit_scene_photos(credits)
+    missing = [index for index in queries if index not in photos]
+    if network and len(credits) < min(40, len(queries)):
+        detail = ", ".join(f"{index + 1}: {queries[index]}" for index in missing)
+        raise RuntimeError(f"Found only {len(credits)} distinct documentary photos. Missing beats: {detail}")
+    chapters = {chapter.scene_index: chapter.title for chapter in script.chapters}
+    shots, assignments, motions, cursor, photo_index = [], [], [], 0, 0
+    chapter = ""
+    for index, scene in enumerate(script.scenes):
+        chapter = chapters.get(index, chapter)
+        path, credit = photos.get(index, (None, None))
+        motion = PHOTO_MOTIONS[photo_index % len(PHOTO_MOTIONS)] if path else None
+        kind = scene.visual_type if path else "documentary_graphic"
+        source = scene.chart_data["source_note"]
+        if credit:
+            source = f"Photo: {credit['title'].rsplit('.', 1)[0].replace('_', ' ')}"
+            if credit["artist"]:
+                source += f" · {credit['artist']}"
+            photo_index += 1
+        look = Editorial(kind, "#F3D279", source, motion=motion or "zoom-in", photo_path=path, chapter=chapter)
+        shots.append(SceneShot(cursor, VisualBeat(kind, (), 0), look, {}))
+        assignments.append([path.name] if path else [])
+        motions.append(motion)
+        cursor += scene_frames(scene.duration_seconds)
+    brand = _brand("Documentary", 0)
+    return (brand, brand), shots, {"logos": {}, "scenes": [shot.look.kind for shot in shots],
+                                   "scene_photos": assignments, "photo_motion": motions,
+                                   "missing_photo_scenes": missing, "photo_credits": credits}
+
+
+def _plan_consumer(script: VideoScript, network: bool) -> tuple[tuple[Brand, Brand], list[SceneShot], dict]:
+    topic = consumer_topic(script.topic)
+    story = CONSUMER_STORIES[topic]
+    brand = _brand(story.brand, 0)
+    queries = {index: scene.image_query for index, scene in enumerate(script.scenes[:-1]) if scene.image_query}
+    if not queries:
+        queries = {index: scene.image_query for index, scene in enumerate(consumer_script(script.topic).scenes[:-1])
+                   if index < len(script.scenes) - 1}
+    options = TOPIC_QUERIES[topic]
+    fallbacks = {index: ROLEX_PHOTO_SEARCHES.get(query, options[index % len(options)])
+                 for index, query in queries.items()}
+    photos = fetch_scene_photos(queries, network=network, fallbacks=fallbacks)
+    credits = [credit for _, credit in photos.values()]
+    audit_scene_photos(credits)
+    if network and (0 not in photos or len(photos) < 6):
+        raise RuntimeError(f"Need a cover and at least six distinct licensed photos, found {len(photos)} for {script.topic}")
+    if scene_frames(script.scenes[-1].duration_seconds) < scene_frames(OUTRO_SECONDS):
+        raise RuntimeError(f"The closing scene is too short for the subscribe cue in {script.topic}")
+    cursor, shots, scene_photos, motions, photo_index = 0, [], [], [], 0
+    total = sum(scene_frames(scene.duration_seconds) for scene in script.scenes)
+    for index, scene in enumerate(script.scenes):
+        kind = "consumer_opening" if index == 0 else "consumer_close" if index == len(script.scenes) - 1 else "consumer_body"
+        path, _ = photos.get(index, (None, None))
+        motion = PHOTO_MOTIONS[photo_index % len(PHOTO_MOTIONS)] if path else None
+        photo_index += int(path is not None)
+        look = Editorial(kind, "#9CEEDB", story.source, lead=story.brand, total_frames=total,
+                         motion=motion or "zoom-in", photo_path=path)
+        shots.append(SceneShot(cursor, VisualBeat(kind, (), 0), look, {}))
+        scene_photos.append([path.name] if path else [])
+        motions.append(motion)
+        cursor += scene_frames(scene.duration_seconds)
+    plan = {"logos": {}, "scenes": [shot.look.kind for shot in shots], "mood": "consumer",
+            "number_punch_frames": [], "scene_photos": scene_photos, "photo_motion": motions, "source": story.source,
+            "subscribe_badge": {"handle": "@MetricFlowHQ", "start_frame": total - scene_frames(OUTRO_SECONDS),
+                                "frames": scene_frames(OUTRO_SECONDS)},
+            "photo_credits": credits}
+    return (brand, brand), shots, plan
+
+
 def plan_render(script: VideoScript, *, fetch_logos: bool = False,
                 words: list[WordTiming] | None = None, mode: str = "shorts") -> tuple[tuple[Brand, Brand], list[SceneShot], dict]:
+    if script.chapters:
+        return _plan_documentary(script, fetch_logos)
+    if mode == "shorts" and script.is_price_short:
+        brand = _brand("MetricFlow", 0)
+        shots, cuts, punches = [], [], []
+        cursor = 0
+        for index, scene in enumerate(script.scenes):
+            look = Editorial(SHORT_VISUAL, "#9CEEDB", scene.chart_data["source_note"], lead=brand.name,
+                             price_beat=index, loop_opening=script.scenes[0])
+            shots.append(SceneShot(cursor, VisualBeat(SHORT_VISUAL, (), 0), look, {}))
+            for cut in SHORT_CUTS[index]:
+                frame = cursor + scene_frames(cut.seconds)
+                cuts.append(frame)
+                if cut.pop:
+                    punches.append(frame)
+            cursor += scene_frames(scene.duration_seconds)
+        follow = shots[SHORT_FOLLOW_BEAT].start_frame + scene_frames(SHORT_FOLLOW_OFFSET)
+        return (brand, brand), shots, {
+            "logos": {}, "scenes": [SHORT_VISUAL] * len(shots), "photo_credits": [],
+            "pattern_interrupt_frames": cuts, "number_punch_frames": punches,
+            "follow_badge": {"handle": "@MetricFlowHQ", "start_frame": follow, "frames": FPS},
+        }
+    if mode == "shorts" and script.scenes[0].visual_type == "consumer_price":
+        return _plan_consumer(script, fetch_logos)
     battle = get_battle(script.topic)
     labels = [battle.left, battle.right] if battle else next(
         (scene.chart_data["labels"] for scene in script.scenes if scene.visual_type == "bar_chart_race"),
@@ -1190,15 +1939,24 @@ def plan_render(script: VideoScript, *, fetch_logos: bool = False,
     _logo_original.cache_clear()
     _icon.cache_clear()
     story = get_story(script.topic)
+    week_two = get_week_two(script.topic)
     lead = story.brands[0] if story else ""
     iphone = lead == "Apple"
     total = sum(scene_frames(scene.duration_seconds) for scene in script.scenes)
-    assets = fetch_photos(script.topic, network=fetch_logos)
+    per_scene = {}
+    if not story and not week_two and not battle:
+        queries = {index: script.scenes[index].image_query for index in (0, 3)
+                   if index < len(script.scenes) and script.scenes[index].image_query}
+        per_scene = fetch_scene_photos(queries, network=fetch_logos)
+    assets = tuple(per_scene.values()) if per_scene else fetch_photos(script.topic, network=fetch_logos)
     caption = LAUNCH_PHOTO_HOOKS.get(lead)
     covers = sorted(assets, key=lambda entry: caption[0] not in entry[1]["title"].casefold()) if caption else assets
     hook_asset = next(((path, path.with_name(credit["hook_file"]), credit["title"].casefold()) for path, credit in covers
                        if credit.get("hook_file") and Path(credit["hook_file"]).name == credit["hook_file"]
                        and path.with_name(credit["hook_file"]).is_file()), None)
+    if 0 in per_scene:
+        path, credit = per_scene[0]
+        hook_asset = (path, path, credit["title"].casefold())
     if mode == "shorts" and fetch_logos and not hook_asset:
         raise RuntimeError(f"No attributed cover photo available for {script.topic}")
     hook_text = caption[1] if caption else photo_hook_text(script.topic, script.hook)
@@ -1210,7 +1968,7 @@ def plan_render(script: VideoScript, *, fetch_logos: bool = False,
     source = {"Apple":"APPLE / TEARDOWN ESTIMATE","Nvidia":"SEC / MARKET DATA","Amazon":"SEC / FY2025",
               "Starbucks":"STARBUCKS FY2025","Costco":"COSTCO FILINGS","Ferrari":"COMPANY FILINGS / ECB",
               "OpenAI":"UBS / REUTERS ESTIMATES"}.get(lead,"ILLUSTRATIVE DATA" if not fetch_logos else "SEE SOURCE NOTES")
-    if week_two := get_week_two(script.topic):
+    if week_two:
         source = {"McDonald's":"MCDONALD’S · JUNE 2024", "Microsoft":"MICROSOFT ANNUAL REPORTS",
                   "Visa":"VISA FY2025 10-K", "OpenAI":"OPENAI · JULY 2025",
                   "Spotify":"SPOTIFY FY2025 20-F", "Netflix":"SEC FILINGS · 2007–2012",
@@ -1223,7 +1981,9 @@ def plan_render(script: VideoScript, *, fetch_logos: bool = False,
         requested = PHOTO_BEATS.get(lead, {}).get(index, ())
         if not story and index == 0 and assets and not (mode == "shorts" and hook_asset):
             requested = ((assets[0][1]["title"].casefold(), ""),)
-        if not story and index == 3 and len(assets) > 1:
+        if index == 3 and index in per_scene:
+            requested = ((per_scene[index][1]["title"].casefold(), ""),)
+        elif not story and index == 3 and len(assets) > 1:
             requested = ((assets[1][1]["title"].casefold(), ""),)
         for needle, label in requested:
             match = next(((path, credit) for path, credit in assets
@@ -1274,7 +2034,7 @@ def plan_render(script: VideoScript, *, fetch_logos: bool = False,
 
 def transition_frame(script: VideoScript, shots: list[SceneShot], index: int, size: tuple[int, int],
                      brands: tuple[Brand, Brand], total: int) -> Image.Image | None:
-    if index == 0 or shots[index].look.lead or shots[index].look.photos or shots[index-1].look.photos:
+    if index == 0 or script.chapters or shots[index].look.lead or shots[index].look.photos or shots[index-1].look.photos:
         return None
     frame = shots[index].start_frame-1
     previous = shots[index-1]
@@ -1284,15 +2044,31 @@ def transition_frame(script: VideoScript, shots: list[SceneShot], index: int, si
 
 def render_script(script: VideoScript, directory: Path, mode: str = "shorts",
                   *, fetch_logos: bool = False, words: list[WordTiming] | None = None) -> list[Path]:
+    if mode == "shorts" and script.storyboard:
+        directory.mkdir(parents=True, exist_ok=True)
+        return _render_storyboard(script, directory, fetch_logos, words)
     brands, shots, plan = plan_render(script, fetch_logos=fetch_logos, words=words, mode=mode)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "visual_plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
     total = sum(scene_frames(scene.duration_seconds) for scene in script.scenes)
     size = SHORTS_SIZE if mode == "shorts" else LONG_SIZE
+    def render(index: int) -> Path:
+        scene, shot = script.scenes[index], shots[index]
+        return render_scene(scene, directory / f"scene_{index:02d}.mp4", mode,
+                            start_frame=shot.start_frame, brands=brands, history=shot.history,
+                            beat=shot.beat, total_frames=total, look=shot.look,
+                            previous=transition_frame(script, shots, index, size, brands, total))
+
+    if not script.chapters:
+        return [render(index) for index in range(len(shots))]
     clips = []
-    for index, (scene, shot) in enumerate(zip(script.scenes, shots, strict=True)):
-        clips.append(render_scene(scene, directory / f"scene_{index:02d}.mp4", mode,
-                                  start_frame=shot.start_frame, brands=brands, history=shot.history,
-                                  beat=shot.beat, total_frames=total, look=shot.look,
-                                  previous=transition_frame(script, shots, index, size, brands, total)))
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="documentary-scene") as workers:
+        try:
+            for index, clip in enumerate(workers.map(render, range(len(shots))), 1):
+                clips.append(clip)
+                if index % 10 == 0 or index == len(shots):
+                    print(f"  Rendered {index}/{len(shots)} documentary scenes", flush=True)
+        except BaseException:
+            workers.shutdown(cancel_futures=True)
+            raise
     return clips

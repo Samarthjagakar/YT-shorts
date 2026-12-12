@@ -1,6 +1,10 @@
 .env
 .env.*
 !.env.example
+client_secrets.json
+client_secret_*.json
+token.json
+token.json.*
 __pycache__/
 *.py[cod]
 .venv/
@@ -9,5 +13,6 @@ win32/
 Microsoft/
 assets/logos/
 assets/photos/
+assets/illustrations/
 output/
 /output final/

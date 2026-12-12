@@ -13,19 +13,9 @@ from PIL import Image, ImageDraw
 
 from .launch_pack import get_story
 from .metadata import IST, editorial_fields, photo_credit_text, write_metadata
-from .runtime import FPS, atomic_mp4, ffmpeg_path, ffprobe_path, probe_media
+from .runtime import FPS, atomic_mp4, chapter_timestamp, ffmetadata_text, ffmpeg_path, ffprobe_path, probe_media
 from .thumbnails import generate_thumbnail, resolve_video_path
 from .typography import paint_text
-
-
-def _time(seconds: int) -> str:
-    hours, remainder = divmod(seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
-
-
-def _fftext(text: str) -> str:
-    return "".join("\\"+char if char in "\\=;#" else char for char in text)
 
 
 def _chapter_card(path: Path, title: str, index: int, count: int) -> None:
@@ -97,9 +87,9 @@ def _encode(folder, video, marker, entries, durations, credits, sources, temp, c
     card_seconds = 2
     for i, ((path, title), duration) in enumerate(zip(entries,durations,strict=True)):
         title = title or path.stem
-        chapters.append(f"{_time(math.floor(elapsed+1e-7))} {title}")
+        chapters.append(f"{chapter_timestamp(math.floor(elapsed+1e-7))} {title}")
         media_chapters.extend(("[CHAPTER]","TIMEBASE=1/1000", f"START={round(elapsed*1000)}",
-                               f"END={round((elapsed+duration+card_seconds)*1000)}",f"title={_fftext(title)}"))
+                               f"END={round((elapsed+duration+card_seconds)*1000)}",f"title={ffmetadata_text(title)}"))
         card = temp / f"chapter_{i+1:02d}.png"
         _chapter_card(card, title, i+1, len(entries))
         inputs.extend(("-threads","2","-i",str(path),"-loop","1","-framerate",str(FPS),
