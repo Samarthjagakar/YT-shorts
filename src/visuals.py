@@ -32,9 +32,9 @@ from .media_fetcher import audit_scene_photos, fetch_photos, fetch_scene_photos
 from .reviewed_shorts import REVIEWED_SHORTS
 from .week_two import get_week_two, photo_hook_text
 from .runtime import FPS, atomic_mp4, ffmpeg_path, probe_media, scene_frames
-from .scriptwriter import (COSTCO_TOPIC, DOCUMENTARY_VISUALS, EXPLAINER_VISUALS, ILLUSTRATION_STYLE, MICRO_STYLE, PRODUCT_PHOTO_STYLE, SHORT_CUTS,
+from .scriptwriter import (COSTCO_TOPIC, DOCUMENTARY_VISUALS, EXPLAINER_VISUALS, PRODUCT_PHOTO_STYLE, SHORT_CUTS,
                            SHORT_FOLLOW_BEAT, SHORT_FOLLOW_OFFSET, SHORT_VISUAL, Scene, ShortCut,
-                           VideoScript, cloudflare_credentials, consumer_script)
+                           VideoScript, cinema_action, cinema_prompt, cloudflare_credentials, consumer_script)
 from .story_edits import BUILD_COST, GAP, IPHONE_BEATS, RETAIL_PRICE, REVEALS, reveal_frame
 from .typography import fit_text_to_box, paint_text
 from .week1 import get_battle
@@ -1293,10 +1293,7 @@ def _consumer_background(size: tuple[int, int]) -> Image.Image:
 
 
 def _illustration_prompt(action: str) -> str:
-    if MICRO_STYLE in action:
-        return (f"{action.rstrip('.')}. Vertical 9:16 composition, full-bleed picture. Keep faces, hands and "
-                "the main action centered between 20 and 60 percent of frame height. Keep the lower third "
-                "clear of the action. No logos, letters, watermarks or borders.")
+    action = cinema_action(action)
     if PRODUCT_PHOTO_STYLE in action:
         framing = (
             "Frame the watch as the largest sharp object, centered horizontally between "
@@ -1307,16 +1304,12 @@ def _illustration_prompt(action: str) -> str:
             "20 and 60 percent of frame height, with its key details visible after a center crop. "
             "Picture extends to every edge. Leave the top headline area and lower caption area clear. "
         )
-        return (f"{action.rstrip('.')}. Objects-only studio photograph. No portraits, faces, torsos, drawn outlines, "
-                f"or comic treatment. {framing}"
-                "No extra words, watermarks, frames or borders.")
-    direction = action.rstrip(".") if ILLUSTRATION_STYLE in action else f"{action.rstrip('.')}. {ILLUSTRATION_STYLE}"
-    return (f"{direction}. Film still with stable character design, angular layered shapes, "
-            "deep midnight navy and teal with brass and rust accents. Keep faces, hands and the hero prop "
-            "within the central 65 percent of the width and between 20 and 60 percent of the frame height. "
-            "Leave the top badge area and the lower third clear of important details. Native 9:16 vertical composition, "
-            "with picture details extending to every edge. Dramatic industrial or retail environment. "
-            "No logos, letters, numerals, typography, watermarks or borders.")
+        return cinema_prompt(f"{action}. Objects-only studio photograph. {framing.strip()}")
+    return cinema_prompt(
+        f"{action}. Full-bleed vertical 9:16 framing. Keep one main subject in crisp focus with natural "
+        "skin texture or physically realistic object detail, real glass and metal reflections, and subtle film grain. "
+        "Keep the subject between 20 and 60 percent of frame height and leave the lower third clear of the action."
+    )
 
 
 def _flux_image(prompt: str, account: str, token: str) -> Image.Image:
@@ -1488,6 +1481,8 @@ def _story_artwork(script: VideoScript, *, network: bool,
                 if status in {401, 403, 429} or not script.is_micro_story:
                     reason = failure
         if image is None:
+            if network and script.is_micro_story and script.source not in {"mock", "fallback"}:
+                raise RuntimeError(f"Cinema shot {i + 1} could not be generated ({reason or failure})")
             image = _procedural_illustration(shot.illustration_prompt, i % 8)
             if script.is_micro_story:
                 image = ImageEnhance.Color(ImageEnhance.Brightness(image).enhance(1.24)).enhance(1.24)

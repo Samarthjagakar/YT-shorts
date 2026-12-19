@@ -29,10 +29,18 @@ STORY_VISUAL = "story_short"
 MICRO_STORY = "micro_story"
 MICRO_BEATS = (2.0, 4.0, 10.0, 6.0)
 MICRO_SHOTS = (120, 120, 120, 100, 100, 100, 100, 100, 100, 120, 120, 120)
-MICRO_STYLE = "bright vibrant lighting, cinematic action close-up, expressive character emotion, no text"
+CINEMA_PREFIX = ("35mm live-action cinema still, photorealistic film photography, shot on ARRI Alexa, "
+                 "shallow depth of field, warm dramatic lighting, crisp focus")
+CINEMA_EXCLUSIONS = ("Avoid sketch, illustration, cartoon, painting, drawing, vector, anime, "
+                     "deformed hands, distorted text. No lettering, logos, watermarks, or borders.")
+LEGACY_PHOTO_DIRECTIONS = (
+    r"editorial (?:dark-mode )?vector illustration, dramatic rim lighting, high contrast, no text",
+    r"bright vibrant lighting, cinematic action close-up, expressive character emotion, no text",
+)
+NON_PHOTO_DIRECTION = re.compile(r"\b(?:sketch(?:es)?|illustrations?|cartoons?|paintings?|drawings?|"
+                                 r"vectors?|anime|handshakes?|shak(?:e|es|ing) hands)\b", re.I)
 BANNED_NARRATION = re.compile(r"\b(?:estimat(?:e|es|ed|ing|ions?)|revenues?|distribution|partners?|company[-\s]wide|margins?)\b", re.I)
 COSTCO_TOPIC = "Costco Changed Its $1.50 Hot Dog Combo"
-ILLUSTRATION_STYLE = "editorial dark-mode vector illustration, dramatic rim lighting, high contrast, no text"
 PRODUCT_PHOTO_STYLE = "photorealistic luxury product photography, realistic metal and glass, soft studio light"
 SHORT_HOOK_SECONDS = 1.8
 SHORT_BEAT_SECONDS = (SHORT_HOOK_SECONDS, 4.2, 6.0, 5.0, 5.0)
@@ -68,11 +76,16 @@ def _valid_query(query: Any) -> bool:
     return isinstance(query, str) and len(query) <= 100 and 2 <= len(_search_words(query)) <= 4
 
 
-def _styled_illustration(prompt: str) -> str:
-    prompt = prompt.strip()
-    if any(style in prompt.casefold() for style in (ILLUSTRATION_STYLE, PRODUCT_PHOTO_STYLE, MICRO_STYLE)):
-        return prompt
-    return f"{prompt.rstrip('.')}. {ILLUSTRATION_STYLE}."
+def cinema_action(prompt: str) -> str:
+    """Recover the shot direction from both current and archived storyboard prompts."""
+    action = prompt.strip().removeprefix(CINEMA_PREFIX).removesuffix(CINEMA_EXCLUSIONS)
+    for direction in LEGACY_PHOTO_DIRECTIONS:
+        action = re.sub(rf"\s*{direction}\.?\s*$", "", action, flags=re.I)
+    return action.strip(" .")
+
+
+def cinema_prompt(action: str) -> str:
+    return f"{CINEMA_PREFIX}. {action.rstrip('.')}. {CINEMA_EXCLUSIONS}"
 
 
 def _beat_query(scene, subject: str) -> str:
@@ -124,10 +137,10 @@ class Scene:
         if query != "" and not _valid_query(query):
             raise ScriptValidationError(f"scenes[{index}].image_query must contain 2–4 descriptive terms")
         illustration = raw.get("illustration_prompt", "")
-        if not isinstance(illustration, str) or illustration and not 30 <= len(illustration.strip()) <= 900:
+        if not isinstance(illustration, str) or illustration and not 30 <= len(cinema_action(illustration)) <= 900:
             raise ScriptValidationError(f"scenes[{index}].illustration_prompt must describe a concrete action")
         return cls(narration.strip(), kind, chart, sfx, float(duration), query.strip(),
-                   _styled_illustration(illustration) if illustration else "")
+                   cinema_prompt(cinema_action(illustration)) if illustration else "")
 
 
 @dataclass(frozen=True)
@@ -155,7 +168,7 @@ class IllustrationShot:
         fields = {"illustration_prompt", "duration_seconds"}
         if (not isinstance(raw, dict) or not fields <= raw.keys() <= fields | ({"video_query"} if micro else set())
                 or not isinstance(raw["illustration_prompt"], str)
-                or not 30 <= len(raw["illustration_prompt"].strip()) <= 900
+                or not 30 <= len(cinema_action(raw["illustration_prompt"])) <= 900
                 or type(raw["duration_seconds"]) not in (int, float)):
             raise ScriptValidationError("Storyboard shots need a specific prompt and a numeric duration")
         duration = raw["duration_seconds"]
@@ -163,11 +176,10 @@ class IllustrationShot:
         if micro:
             if not 1.5 <= duration <= 2 or (query != "" and not _valid_query(query)):
                 raise ScriptValidationError("Micro-story shots need 1.5–2s cuts and optional stock search terms")
-            prompt = f"{raw['illustration_prompt'].strip().removesuffix('.').removesuffix(MICRO_STYLE).rstrip('. ')}. {MICRO_STYLE}."
-            return cls(prompt, duration, query.strip())
+            return cls(cinema_prompt(cinema_action(raw["illustration_prompt"])), duration, query.strip())
         if not (2.5 <= duration <= 3.5 or index == 0 and duration == SHORT_HOOK_SECONDS):
             raise ScriptValidationError("Storyboard shots need a 2.5–3.5s duration (1.8s opener)")
-        return cls(_styled_illustration(raw["illustration_prompt"]), duration)
+        return cls(cinema_prompt(cinema_action(raw["illustration_prompt"])), duration)
 
 
 # The first cut in each row starts at the corresponding narration beat.
@@ -874,6 +886,8 @@ def _micro_story(topic: str, openings: list, beats: list, shots: list, titles: l
               for index, (beat, duration) in enumerate(zip(beats, MICRO_BEATS, strict=True))]
     board = tuple(IllustrationShot.from_dict({**shot, "duration_seconds": frames / FPS}, index, micro=True)
                   for index, (shot, frames) in enumerate(zip(shots, MICRO_SHOTS, strict=True)))
+    if any(NON_PHOTO_DIRECTION.search(cinema_action(shot.illustration_prompt)) for shot in board):
+        raise ScriptValidationError("Use live-action shot directions with one subject and no handshakes")
     script = _lock_hook(VideoScript(topic, scenes[0].narration, scenes, sources=sources, storyboard=board,
                                    description=description.strip(), title_drafts=tuple(titles)),
                         tuple(map(tuple, openings)))
@@ -902,18 +916,18 @@ def _red_bull_story(topic: str, mock: bool) -> VideoScript:
     ]
     hero = "A tired 1980s Austrian traveler with sandy hair, white shirt and loosened navy tie"
     actions = [
-        (f"{hero} jolts awake as a tiny amber glass bottle touches his lips, sunlit Bangkok counter", ""),
-        (f"{hero} pushes a case of toothpaste tubes across a Bangkok shop counter", "toothpaste tube closeup"),
-        ("A gloved customs clerk pushes a tiny amber tonic bottle back across a slammed metal checkpoint window", ""),
-        ("An Austrian traveler and a Thai drink maker shake hands over a tiny amber bottle, warm Bangkok office", ""),
-        ("Two hands slide stacks of banknotes together next to a tiny amber drink bottle, overhead tabletop", "counting cash closeup"),
+        (f"{hero} jolts awake as the neck of a bare amber glass bottle touches his lips at a sunlit Bangkok counter", ""),
+        ("Over the shoulder of a sandy-haired salesman looking down into his open sample case, rows of plain toothpaste tubes in sharp focus", "toothpaste tube closeup"),
+        ("Macro at a customs counter, one small glass bottle in deep silhouette against a closed ribbed steel shutter, amber rim light traces the glass outline, the bottle's front is in shadow", ""),
+        ("Single-subject close-up in tight side profile of a middle-aged Thai drink maker in a cream shirt, studying something below camera under a warm desk lamp. Crop tight from forehead to collarbone", ""),
+        ("Extreme low-angle macro of two bundles of banknotes on a teak desk, focus on the compressed paper edges and plain paper bands. Printed faces of the banknotes point away from the camera", "banknote stacks closeup"),
         ("Explosive macro of soda bubbles racing up inside a glass of amber tonic", "carbonated drink bubbles"),
         ("A silver steel filling nozzle lowers into a row of unmarked slender silver and blue cans", "beverage can factory"),
         ("A conveyor whips rows of slender silver cans around a stainless steel turn, low tracking angle", "aluminum cans conveyor"),
-        ("A hand pulls open an unmarked slim blue and silver chilled can at a sunny Austrian cafe", "opening soda can"),
-        ("A tiny amber drink bottle stands beside a row of modern silver and blue cans, dramatic side light", ""),
-        ("A Thai delivery worker in a rolled-sleeve teal work shirt tips an amber glass bottle up during a street break", ""),
-        (f"{hero} raises the tiny amber bottle toward his lips again, the same sunlit Bangkok counter", ""),
+        ("Table-height macro of one smooth silver aluminum can at a sunny Austrian cafe, focus on condensation and bare brushed metal. Cafe windows blur in the background, upper rim cropped out", "chilled soda can"),
+        ("A tiny amber glass flask and a taller plain aluminum can in shadow on a warm studio table, strong amber backlight traces the outlines and reveals the different silhouettes", ""),
+        ("Tight side profile of a Thai delivery worker in a teal work shirt, lips touch the neck of one small amber bottle entering from the right edge. Crop below the collarbones", ""),
+        (f"{hero} holds a bare amber glass bottle just below his lips at the same sunlit Bangkok counter, one face in sharp focus", ""),
     ]
     return _micro_story(topic, openings, beats,
                         [{"illustration_prompt": action, "video_query": query} for action, query in actions],
@@ -988,9 +1002,12 @@ beats: four objects with narration and title. Optional callouts have amount, lab
 Keep any beat-one cue in all three openings. The selected opening will replace beats[0].narration.
 shots: exactly 12 objects with illustration_prompt and optional video_query (2–4 generic stock terms
 for objects or actions only, never for reenactments of a real person). The shot counts per beat are 1, 2, 6, 3.
-Use short, distinct close-up actions. Repeat recurring character details consistently. End on matching
-framing to the first shot. Give actionable stock queries on some middle shots for visual variety.
-Use bright vibrant lighting, cinematic action close-up, expressive character emotion, no text.
+Use dramatic macro object shots, over-the-shoulder perspectives, and single-subject close-ups.
+Avoid visible hand-to-hand contact and complex hand poses. Show a deal through a prop or one person's reaction.
+Repeat recurring character details consistently. Match the last framing to the first shot.
+Give actionable stock queries on some middle shots for visual variety.
+Visual style: {CINEMA_PREFIX}. {CINEMA_EXCLUSIONS}
+Write only the action in each illustration_prompt. The renderer supplies the shared style and exclusions.
 titles: three distinct specific titles under 55 characters. description: two sentences.
 """
     model, correction = PRIMARY_MODEL, ""

@@ -8,8 +8,9 @@ from PIL import Image, ImageChops
 from src.assembler import _story_caption_chunks
 from src.hooks import reviewed_drafts
 from src.runtime import FPS
-from src.scriptwriter import COSTCO_TOPIC, PRODUCT_PHOTO_STYLE, ScriptValidationError, VideoScript, _legacy_short, _lock_hook
-from src.visuals import (ILLUSTRATION_MODEL, SHORTS_SIZE, _black_matte_box, _flux_image, _pexels_clip,
+from src.scriptwriter import (CINEMA_EXCLUSIONS, CINEMA_PREFIX, COSTCO_TOPIC, PRODUCT_PHOTO_STYLE, RED_BULL_STORY,
+                              ScriptValidationError, VideoScript, _legacy_short, _lock_hook, _red_bull_story)
+from src.visuals import (ILLUSTRATION_MODEL, SHORTS_SIZE, _black_matte_box, _flux_image, _illustration_prompt, _pexels_clip,
                          _short_vignette, _story_artwork, _story_frame)
 from src.voiceover import WordTiming, story_reveal_frames
 
@@ -45,6 +46,31 @@ def test_mock_artwork_is_local_and_shot_specific(rolex, monkeypatch):
     assert all(row["provider"] == "procedural" and PRODUCT_PHOTO_STYLE in row["illustration_prompt"] for row in provenance)
     assert all("Objects-only studio photograph" in row["illustration_prompt"] for row in provenance)
     assert images[0].size == SHORTS_SIZE
+
+
+def test_red_bull_cinema_prefix_and_single_subject_at_six_seconds():
+    script = _red_bull_story(RED_BULL_STORY, mock=True)
+    assert script.storyboard_frames[3] == 6 * FPS
+    for shot in script.storyboard:
+        prompt = _illustration_prompt(shot.illustration_prompt)
+        assert shot.illustration_prompt.startswith(CINEMA_PREFIX)
+        assert prompt.startswith(CINEMA_PREFIX) and prompt.endswith(CINEMA_EXCLUSIONS)
+        assert prompt.count(CINEMA_PREFIX) == prompt.count(CINEMA_EXCLUSIONS) == 1
+    shot = script.storyboard[3].illustration_prompt.casefold()
+    assert "single-subject close-up" in shot and "shake hands" not in shot
+    assert VideoScript.from_dict(script.to_dict()) == script
+
+
+def test_live_micro_story_does_not_substitute_procedural_art(monkeypatch, tmp_path):
+    def failed_request(*args):
+        raise ValueError("no usable image")
+
+    script = _red_bull_story(RED_BULL_STORY, mock=False)
+    monkeypatch.setattr("src.visuals.ILLUSTRATION_CACHE", tmp_path)
+    monkeypatch.setattr("src.visuals.cloudflare_credentials", lambda: ("fixture", "fixture"))
+    monkeypatch.setattr("src.visuals._flux_image", failed_request)
+    with pytest.raises(RuntimeError, match="Cinema shot 4 could not be generated"):
+        _story_artwork(script, network=True, indices=[3])
 
 
 def test_cloudflare_endpoint_decodes_base64_artwork(monkeypatch):
