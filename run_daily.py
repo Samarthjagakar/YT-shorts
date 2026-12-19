@@ -7,7 +7,6 @@ import os
 import subprocess
 from contextlib import contextmanager
 from datetime import timedelta
-from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,6 +14,7 @@ from PIL import Image, ImageFilter, ImageOps
 
 from main import build
 from src.metadata import (next_upload_date, photo_credit_text, read_completed, read_topics, topic_key,
+                          upload_receipt_path as receipt_path,
                           write_metadata, write_upload_sheet)
 from src.scriptwriter import DOCUMENTARY_MAX_SCENES, DOCUMENTARY_MIN_SCENES, DOCUMENTARY_MIN_SECONDS, mock_requested
 from src.youtube_uploader import (DESCRIPTION_LIMIT, UploadError, save_local_json, studio_url, upload_payload,
@@ -44,11 +44,6 @@ def daily_lock(root: Path):
             except BlockingIOError as exc:
                 raise UploadError("A daily run is already active.") from exc
         yield
-
-
-def receipt_path(root: Path, topic: str, mode: str) -> Path:
-    key = sha256(topic_key(topic).encode("utf-8")).hexdigest()[:24]
-    return root / ".youtube_uploads" / f"{key}-{mode}.json"
 
 
 def next_topic(root: Path, topics: list[str]) -> tuple[int, str, dict[str, dict]] | None:
@@ -83,7 +78,8 @@ def _completed_pair(root: Path, topic: str, states: dict[str, dict], mock: bool)
                 eligible = (seconds >= DOCUMENTARY_MIN_SECONDS and row.get("chapters")
                             and DOCUMENTARY_MIN_SCENES <= verification.get("scene_count", 0) <= DOCUMENTARY_MAX_SCENES)
             else:
-                eligible = row.get("trailer") and verification.get("illustration_shots") == 8 and 20 <= seconds <= 23
+                eligible = (row.get("trailer") and 20 <= seconds <= 23
+                            and (verification.get("micro_story") or verification.get("illustration_shots") == 8))
             if eligible:
                 result[mode] = row
                 break

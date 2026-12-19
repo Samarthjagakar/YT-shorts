@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 import wave
 from collections.abc import Callable
@@ -87,11 +88,67 @@ def _round_pill(width: int, height: int) -> str:
             f"l 0 {r} b 0 {r-c} {r-c} 0 {r} 0")
 
 
+def _story_caption_chunks(words: list[WordTiming], line: str, width: int):
+    tokens = list(_caption_tokens(words, True))
+    stops = {}
+    previous = 0
+    for mark in re.finditer(r"(?<!\d)[.!?,]|[.,](?!\d)", line):
+        position = sum(char.isalnum() for char in line[:mark.start()])
+        stops[position] = mark.group()
+    for index, token in enumerate(tokens):
+        previous += sum(char.isalnum() for char in token.text)
+        if previous in stops and not token.text.endswith((".", "!", "?", ",")):
+            tokens[index] = replace(token, text=token.text + stops[previous])
+    aliases = (
+        (("seven", "hundred", "ninety", "nine"), "799"),
+        (("f", "eighties"), "F80s"), (("f", "eighty"), "F80"),
+        (("twenty", "twenty-five"), "2025"),
+    )
+    for phrase, display in aliases:
+        for index in range(len(tokens) - len(phrase), -1, -1):
+            segment = tokens[index:index+len(phrase)]
+            if tuple(word.text.casefold().rstrip(".!?,") for word in segment) == phrase:
+                suffix = segment[-1].text[-1] if segment[-1].text.endswith((".", "!", "?", ",")) else ""
+                tokens[index:index+len(phrase)] = [replace(segment[0], text=display + suffix, end=segment[-1].end)]
+    phrases = []
+    group = []
+    for token in tokens:
+        if group and token.start - group[-1].end > .28:
+            phrases.append(group)
+            group = []
+        group.append(token)
+        if token.text.endswith((".", "!", "?", ",")):
+            phrases.append(group)
+            group = []
+    if group:
+        phrases.append(group)
+    weak_endings = {"a", "an", "and", "at", "by", "for", "in", "of", "per", "that", "the", "to", "with"}
+    for phrase in phrases:
+        while phrase:
+            limit = min(5, len(phrase))
+            options = [n for n in range(1, limit + 1)
+                       if fit_text_to_box(" ".join(t.text for t in phrase[:n]), width, 132, 70, 2).size >= 64]
+            if limit == len(phrase) and limit in options:
+                yield phrase
+                break
+            count = max(options or [1], key=lambda n: (
+                n >= 2 and len(phrase) - n != 1,
+                phrase[n-1].text.casefold() not in weak_endings,
+                n,
+            ))
+            yield phrase[:count]
+            phrase = phrase[count:]
+
+
 def write_karaoke_ass(words: list[WordTiming], path: Path, mode: str, *, phrases: bool = False,
-                      price_short: bool = False, animated: bool = False) -> None:
+                      price_short: bool = False, animated: bool = False,
+                      storyboard_lines: list[str] | None = None,
+                      power_words: frozenset[str] | None = None) -> None:
     width, height = ((1080, 1920) if mode == "shorts" else (1920, 1080))
     left, right = round(width * .06), round(width * (.85 if mode == "shorts" else .94))
     center_x, center_y = (left + right) // 2, round(height * (.74 if mode == "shorts" else .68))
+    if storyboard_lines is not None and power_words is None:
+        center_y = 1358
     text_width = min(740, right - left - 92)
     wrap = phrases or price_short
     header = f"""[Script Info]
@@ -108,18 +165,22 @@ Style: Caption,Arial,76,&H00FFFFFF,&H0000D7FF,&H00101420,&HA0000000,-1,0,0,0,100
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
-    for _, scene_words in groupby(words, key=lambda word: word.scene_index):
-        chunks = list(_caption_chunks(list(scene_words), text_width, phrases, price_short=price_short))
+    for index, scene_words in groupby(words, key=lambda word: word.scene_index):
+        scene_tokens = list(scene_words)
+        chunks = (list(_story_caption_chunks(scene_tokens, storyboard_lines[index], text_width))
+                  if storyboard_lines is not None else
+                  list(_caption_chunks(scene_tokens, text_width, phrases, price_short=price_short)))
         for group_index, group in enumerate(chunks):
             plain = " ".join(word.text for word in group)
-            layout = fit_text_to_box(plain, text_width, 146 if wrap else 96, 76, 2 if wrap else 1)
+            layout = (fit_text_to_box(plain, text_width, 132, 70, 2) if storyboard_lines is not None else
+                      fit_text_to_box(plain, text_width, 146 if wrap else 96, 76, 2 if wrap else 1))
             pill_w, pill_h = layout.width + 76, max(94, layout.height + 40)
             pill = (fr"{{\an7\pos({center_x-pill_w//2},{center_y-pill_h//2})\bord0\shad0"
                     fr"\1c&H18100D&\1a&H19&\p1}}{_round_pill(pill_w, pill_h)}")
             group_end = group[-1].end
             if group_index + 1 < len(chunks):
                 group_end = min(group_end, chunks[group_index + 1][0].start)
-            if not animated and _ass_time(group_end) > _ass_time(group[0].start):
+            if storyboard_lines is None and _ass_time(group_end) > _ass_time(group[0].start):
                 events.append(f"Dialogue: 0,{_ass_time(group[0].start)},{_ass_time(group_end)},Caption,,0,0,0,,{pill}")
             if phrases:
                 if _ass_time(group_end) <= _ass_time(group[0].start):
@@ -134,7 +195,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 events.append(f"Dialogue: 1,{_ass_time(group[0].start)},{_ass_time(group_end)},Caption,,0,0,0,,{line}")
                 continue
             for i, word in enumerate(group):
-                tokens = [r"{\c&H00D7FF&}" + part.text + r"{\c&HFFFFFF&}" if i == j else part.text
+                accent = "00D7FF"
+                if power_words is not None and (numeric_word(word.text)
+                                               or word.text.casefold().strip(".,?!") in power_words):
+                    accent = "00D7FF" if numeric_word(word.text) else "FFFF55"
+                tokens = [fr"{{\c&H{accent}&}}" + part.text + r"{\c&HFFFFFF&}" if i == j else part.text
                           for j, part in enumerate(group)]
                 end = min(group_end, group[i + 1].start) if i + 1 < len(group) else group_end
                 if _ass_time(end) > _ass_time(word.start):
@@ -143,13 +208,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         count = len(row.split())
                         lines.append(" ".join(tokens[offset:offset + count]))
                         offset += count
-                    animation = r"\bord4\shad2\fscx98\fscy98\t(0,85,\fscx100\fscy100)" if animated else ""
+                    if storyboard_lines is not None:
+                        animation = r"\bord4\shad1"
+                    else:
+                        animation = r"\bord4\shad2\fscx98\fscy98\t(0,85,\fscx100\fscy100)" if animated else ""
                     line = fr"{{\an5\pos({center_x},{center_y})\fs{layout.size}{animation}}}" + r"\N".join(lines)
                     events.append(f"Dialogue: 1,{_ass_time(word.start)},{_ass_time(end)},Caption,,0,0,0,,{line}")
     path.write_text(header + "\n".join(events) + "\n", encoding="utf-8-sig")
 
 
 def _ui_sound(kind: str, rng: np.random.Generator, rate: int) -> np.ndarray:
+    if kind == "riser":
+        t = np.arange(round(1.8 * rate), dtype=np.float32) / rate
+        sweep = np.sin(2 * math.pi * (78 * t + 110 * t**2))
+        fade = np.minimum(t / .06, 1) * np.clip((1.8 - t) / .1, 0, 1)
+        return (sweep + .24 * rng.standard_normal(len(t))) * (t / 1.8) ** 2 * fade
+    if kind == "ding":
+        t = np.arange(round(.22 * rate), dtype=np.float32) / rate
+        return (np.sin(2 * math.pi * 880 * t) + .28 * np.sin(2 * math.pi * 1320 * t)) * np.exp(-20 * t)
     if kind == "hook":
         t = np.arange(round(.05 * rate), dtype=np.float32) / rate
         envelope = np.minimum(t / .004, 1) * np.clip((.05 - t) / .033, 0, 1) ** 2
@@ -174,12 +250,25 @@ def synthesize_sfx(script: VideoScript, path: Path, words: list[WordTiming] | No
         if end > start:
             audio[start:end] += gain * signal[:end-start]
 
-    if script.storyboard:
+    if script.is_micro_story:
+        cuts = script.storyboard_frames[:-1]
+        events = {frame: ("pop", "whoosh", "ding")[index % 3] for index, frame in enumerate(cuts)}
+        events.update((frame, "ding") for beat in story_reveal_frames(script, words) for frame, _ in beat)
+        riser = _ui_sound("riser", rng, rate)
+        layer(riser / np.max(np.abs(riser)), 0, 10 ** (-16 / 20))
+        for frame, kind in sorted(events.items()):
+            signal = _ui_sound(kind, rng, rate)
+            layer(signal / np.max(np.abs(signal)), frame * (rate // FPS), 10 ** (-16 / 20))
+    elif script.storyboard:
         shots = script.storyboard_frames[:-1]
-        amounts = [frame for beat in story_reveal_frames(script, words) for frame, _ in beat]
+        reveals = story_reveal_frames(script, words)
+        if script.uses_latte_edit or script.uses_comparison_edit:
+            shots = shots[:1]
+            reveals = reveals[1:]
+        amounts = [frame for beat in reveals for frame, _ in beat]
         for frame in sorted(set(shots) | set(amounts)):
             pop = _ui_sound("pop", rng, rate)
-            if frame == 0 and shots[1] == scene_frames(SHORT_HOOK_SECONDS):
+            if frame == 0 and script.storyboard_frames[1] == scene_frames(SHORT_HOOK_SECONDS):
                 signal = _ui_sound("hook", rng, rate)
             elif frame in shots:
                 whoosh = _ui_sound("whoosh", rng, rate)
@@ -329,12 +418,20 @@ def assemble(script: VideoScript, clips: list[Path], narration: Path, words: lis
     concat_list, joined = work / "clips.txt", work / "visuals_joined.mp4"
     captions, sfx = work / "captions.ass", work / "procedural_sfx.wav"
     lines = []
-    for clip, scene in zip(clips, script.scenes, strict=True):
+    segments = script.storyboard if script.is_micro_story else script.scenes
+    for clip, scene in zip(clips, segments, strict=True):
         escaped = clip.resolve().as_posix().replace("'", "'\\''")
         lines.extend([f"file '{escaped}'", f"duration {scene_frames(scene.duration_seconds) / FPS:.6f}"])
     concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    power_words = None
+    if script.is_micro_story:
+        power_words = frozenset(token for scene in script.scenes for value in (
+            scene.chart_data["title"], *(callout["cue"] for callout in scene.chart_data["callouts"]))
+                                for token in re.findall(r"[^\W_]+", value.casefold()) if len(token) >= 4)
     write_karaoke_ass(words, captions, mode, phrases=not script.is_retention_short and bool(editorial_lead(script.topic)),
-                      price_short=script.is_retention_short, animated=bool(script.storyboard))
+                      price_short=script.is_retention_short,
+                      storyboard_lines=[scene.narration for scene in script.scenes] if script.storyboard else None,
+                      power_words=power_words)
     synthesize_sfx(script, sfx, words)
     with atomic_mp4(joined) as staging:
         subprocess.run([ffmpeg_path(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
@@ -379,7 +476,8 @@ def assemble(script: VideoScript, clips: list[Path], narration: Path, words: lis
         if chapter_lines:
             (work / "chapters.txt").write_text("\n".join(chapter_lines) + "\n", encoding="utf-8")
     if not keep_intermediates:
-        owned_clips = {work / f"scene_{i:02d}.mp4" for i in range(len(script.scenes))}
+        prefix = "shot" if script.is_micro_story else "scene"
+        owned_clips = {work / f"{prefix}_{i:02d}.mp4" for i in range(len(segments))}
         temporary_audio = (bed,) if script.is_retention_short or script.scenes[0].visual_type == "consumer_price" else ()
         for path in (*[clip for clip in clips if clip in owned_clips], joined, sfx, concat_list, *temporary_audio):
             path.unlink(missing_ok=True)

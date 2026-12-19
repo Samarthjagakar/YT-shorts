@@ -91,7 +91,7 @@ def youtube_service(credentials: Credentials | None = None):
 
 
 def upload_payload(title: str, description: str, tags: list[str],
-                   privacy_status: str = "private", category_id: str = "28") -> dict:
+                   privacy_status: str = "private", category_id: str = "28", *, synthetic_media: bool = False) -> dict:
     title = title.strip()
     if (not 1 <= len(title) <= 100 or any(char in title for char in "<>\r\n")
             or re.search(r"#\w", title)):
@@ -106,8 +106,11 @@ def upload_payload(title: str, description: str, tags: list[str],
         raise ValueError("Tags exceed YouTube's 500-character limit.")
     if privacy_status not in {"private", "unlisted", "public"} or not re.fullmatch(r"[0-9]+", category_id):
         raise ValueError("Invalid YouTube privacy status or category ID.")
+    status = {"privacyStatus": privacy_status}
+    if synthetic_media:
+        status["containsSyntheticMedia"] = True
     return {"snippet": {"title": title, "description": description, "tags": tags, "categoryId": category_id},
-            "status": {"privacyStatus": privacy_status}}
+            "status": status}
 
 
 def _thumbnail_type(path: Path, category_id: str) -> str:
@@ -197,12 +200,12 @@ def _wait_for_processing(service, video_id: str, timeout: int) -> None:
 
 def upload_video(video_path, title, description, tags, thumbnail_path=None, privacy_status="private", category_id="28",
                  *, dry_run=False, service=None, state=None, checkpoint=None, processing_timeout=900,
-                 attach_thumbnail=True) -> str | None:
+                 attach_thumbnail=True, synthetic_media=False) -> str | None:
     """Validate or upload a draft. Record the video ID before requesting its thumbnail."""
     video = Path(video_path)
     if not video.is_file() or video.suffix.casefold() != ".mp4" or not video.stat().st_size:
         raise ValueError(f"An existing, non-empty MP4 is required: {video}")
-    body = upload_payload(title, description, tags, privacy_status, category_id)
+    body = upload_payload(title, description, tags, privacy_status, category_id, synthetic_media=synthetic_media)
     thumbnail = Path(thumbnail_path) if thumbnail_path else None
     mime = _thumbnail_type(thumbnail, category_id) if thumbnail else None
     if dry_run:

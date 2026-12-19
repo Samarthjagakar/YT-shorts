@@ -7,9 +7,9 @@ import pytest
 
 from src.assembler import _caption_chunks, synthesize_sfx, write_karaoke_ass
 from src.runtime import FPS, scene_frames
-from src.scriptwriter import SHORT_WORD, ScriptValidationError, VideoScript, generate_script
+from src.scriptwriter import RED_BULL_STORY, SHORT_WORD, ScriptValidationError, VideoScript, _legacy_short, generate_script
 from src.visuals import SHORTS_SIZE, plan_render, render_frame
-from src.voiceover import SAMPLE_RATE, _active_audio, _fit_short_audio, _mock_timings, _shorten_pauses
+from src.voiceover import SAMPLE_RATE, _active_audio, _fit_short_audio, _mock_timings, _shorten_pauses, story_reveal_frames
 
 
 TOPIC = "How Much Profit Starbucks Makes on One $7 Iced Latte"
@@ -17,16 +17,26 @@ TOPIC = "How Much Profit Starbucks Makes on One $7 Iced Latte"
 
 @pytest.fixture
 def short():
-    return generate_script(TOPIC, mock=True)
+    return _legacy_short(TOPIC)
 
 
-@pytest.mark.parametrize("topic", [TOPIC, "How Rolex Makes Billions Selling Fewer Watches", "Other topic"])
-def test_mock_shorts_follow_the_same_five_beat_contract(topic):
+@pytest.mark.parametrize("topic", [RED_BULL_STORY, "Other topic"])
+def test_mock_shorts_follow_the_four_beat_contract(topic):
     script = generate_script(topic, mock=True)
-    assert script.is_retention_short
+    assert script.is_micro_story
     assert VideoScript.from_dict(script.to_dict()) == script
-    assert list(accumulate(scene.duration_seconds for scene in script.scenes)) == [1.8, 6, 12, 17, 22]
-    assert 52 <= sum(len(SHORT_WORD.findall(scene.narration)) for scene in script.scenes) <= 62
+    assert list(accumulate(scene.duration_seconds for scene in script.scenes)) == [2, 6, 16, 22]
+    assert 55 <= sum(len(SHORT_WORD.findall(scene.narration)) for scene in script.scenes) <= 65
+    assert len(script.storyboard) == 12
+    assert all(90 <= last - first <= 120 for first, last in pairwise(script.storyboard_frames))
+    assert script.storyboard_frames[-1] == 1320
+
+
+def test_micro_story_rejects_corporate_vocabulary():
+    script = generate_script(RED_BULL_STORY, mock=True).to_dict()
+    script["scenes"][1]["narration"] = script["scenes"][1]["narration"].replace("a hit", "a margin")
+    with pytest.raises(ScriptValidationError, match="corporate terms"):
+        VideoScript.from_dict(script)
 
 
 @pytest.mark.parametrize(("index", "replacement", "message"), [
@@ -59,22 +69,25 @@ def test_caption_chunks_are_two_to_three_words_at_74_percent(short, tmp_path):
         chunks = _caption_chunks([word for word in words if word.scene_index == index], 740, price_short=True)
         assert all(2 <= len(chunk) <= 3 for chunk in chunks)
     path = tmp_path / "captions.ass"
-    write_karaoke_ass(words, path, "shorts", price_short=True)
+    write_karaoke_ass(words, path, "shorts", price_short=True, animated=True)
     captions = path.read_text(encoding="utf-8-sig")
     assert re.search(r"Dialogue: 1,.*\\pos\(491,1421\)", captions)
+    assert re.search(r"Dialogue: 0,.*\\p1\}", captions)
     assert r"{\c&H00D7FF&}" in captions
 
 
-def test_ui_sounds_follow_each_visual_cut(short, tmp_path):
+def test_latte_ui_sounds_mark_the_hook_and_cost_reveals(short, tmp_path):
     path = tmp_path / "sfx.wav"
-    synthesize_sfx(short, path)
+    words = _mock_timings(short)
+    synthesize_sfx(short, path, words)
     with wave.open(str(path), "rb") as effect:
         rate = effect.getframerate()
         pcm = np.frombuffer(effect.readframes(effect.getnframes()), dtype="<i2").astype(float)
     assert len(pcm) == 22 * rate
     assert short.storyboard_frames[1] == 108
     assert not np.count_nonzero(pcm[round(.05 * rate):round(.12 * rate)])
-    for frame in short.storyboard_frames[:-1]:
+    assert not np.count_nonzero(pcm[2 * rate:5 * rate])
+    for frame, _ in [event for beat in story_reveal_frames(short, words)[1:] for event in beat]:
         start = frame * rate // FPS
         assert np.count_nonzero(pcm[start:start + rate // 10]) > 0
     assert 20 * np.log10(np.max(np.abs(pcm[:rate // 5])) / 32767) == pytest.approx(-16, abs=.01)

@@ -10,7 +10,7 @@ Build `S:\yt-video-engine`, a 100% local, zero-cost ($0.00 burn) Python automati
 - `src/visuals.py`: Uses `matplotlib`, `Pillow`, and `numpy` at 60 FPS to render dark-mode, high-contrast animated visuals (bar-chart races, line trajectories, KPI comparison cards) synced to exact scene durations, cutting every 2.5–3.5 seconds.
 - `src/assembler.py`: Uses FFmpeg subprocesses (preferred over slow MoviePy frame loops) to composite 60 FPS visual clips, burn in karaoke-style word-highlighted captions, mix subtle background audio/SFX, and export H.264 `.mp4` (`yuv420p`, AAC 192kbps).
 - `assets/`: Local folder for optional royalty-free background music loops and subtle whoosh/pop SFX (generate synthetic fallback tones via `numpy`/`scipy` if files are missing so the pipeline never crashes).
-- `output/`: Generated MP4s, audio, and script JSONs organized by timestamp/slug.
+- `output/`: Generated MP4s, audio, and script JSONs. Reuse one folder per topic for all formats, rerenders, retries, and previews.
 
 ## Engineering Rules & Constraints
 1. **Zero Paid Dependencies:** Never introduce paid APIs, cloud rendering, or proprietary SDKs.
@@ -21,3 +21,9 @@ Build `S:\yt-video-engine`, a 100% local, zero-cost ($0.00 burn) Python automati
 
 ## Verification Standard
 Before marking any phase complete, run an end-to-end test command (starting with `--mock`) and verify with `ffprobe` that the output `.mp4` has valid video (`1080x1920`, `60 fps`, `h264`) and audio (`aac`) streams with non-zero duration.
+
+## Hook Scoring and Outlier Titles
+
+- Before finalizing a script, draft three distinct spoken leads, one for each formula family. Use a hidden margin contradiction, a secret rule or scarcity question, and a surprising dollar breakdown. Use an evidence-backed question when the source does not establish the premise.
+- Score leads deterministically. Reward concrete dollar figures and curiosity gaps. Penalize title repetition, financial jargon, and leads over ten words. Lock the highest-scoring eligible lead with an estimated read of at most 1.8 seconds. Put supporting context in the remainder of the first beat and keep the original evidence and callouts aligned.
+- Save the selected lead and scored alternatives in the manifest. For every Short, include three distinct title drafts under 55 characters in the manifest and upload sheet. Keep the stakes specific and support each claim with the script.

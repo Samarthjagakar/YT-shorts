@@ -16,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Iterator
+from urllib.parse import urlsplit
 
 import numpy as np
 import requests
@@ -28,20 +29,20 @@ from .logos import logo_path, preload_logos
 from .launch_pack import get_story
 from .launch_visuals import Canvas, opening as launch_opening, payoff as launch_payoff
 from .media_fetcher import audit_scene_photos, fetch_photos, fetch_scene_photos
+from .reviewed_shorts import REVIEWED_SHORTS
 from .week_two import get_week_two, photo_hook_text
-from .runtime import FPS, atomic_mp4, ffmpeg_path, scene_frames
-from .scriptwriter import (DOCUMENTARY_VISUALS, EXPLAINER_VISUALS, ILLUSTRATION_STYLE, SHORT_CUTS,
+from .runtime import FPS, atomic_mp4, ffmpeg_path, probe_media, scene_frames
+from .scriptwriter import (COSTCO_TOPIC, DOCUMENTARY_VISUALS, EXPLAINER_VISUALS, ILLUSTRATION_STYLE, MICRO_STYLE, PRODUCT_PHOTO_STYLE, SHORT_CUTS,
                            SHORT_FOLLOW_BEAT, SHORT_FOLLOW_OFFSET, SHORT_VISUAL, Scene, ShortCut,
-                           VideoScript, cloudflare_free_plan_confirmed, consumer_script)
+                           VideoScript, cloudflare_credentials, consumer_script)
 from .story_edits import BUILD_COST, GAP, IPHONE_BEATS, RETAIL_PRICE, REVEALS, reveal_frame
-from .typography import paint_text
+from .typography import fit_text_to_box, paint_text
 from .week1 import get_battle
 from .voiceover import WordTiming, numeric_word, story_reveal_frames
 
 SHORTS_SIZE = (1080, 1920)
 LONG_SIZE = (1920, 1080)
-ILLUSTRATION_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
-ILLUSTRATION_REQUEST_SIZE = (576, 1024)
+ILLUSTRATION_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 ILLUSTRATION_CROP = (1080, 1060)
 ILLUSTRATION_CACHE = Path(__file__).resolve().parents[1] / "assets" / "illustrations"
 LOCAL_STORYBOARDS = Path(__file__).resolve().parents[1] / "assets" / "storyboards"
@@ -1292,20 +1293,36 @@ def _consumer_background(size: tuple[int, int]) -> Image.Image:
 
 
 def _illustration_prompt(action: str) -> str:
+    if MICRO_STYLE in action:
+        return (f"{action.rstrip('.')}. Vertical 9:16 composition, full-bleed picture. Keep faces, hands and "
+                "the main action centered between 20 and 60 percent of frame height. Keep the lower third "
+                "clear of the action. No logos, letters, watermarks or borders.")
+    if PRODUCT_PHOTO_STYLE in action:
+        framing = (
+            "Frame the watch as the largest sharp object, centered horizontally between "
+            "20 and 60 percent of frame height, with the entire dial visible after a center crop. Dark navy "
+            "surfaces extend to every edge. Leave the top badge area and lower caption area clear. "
+            if "wristwatch" in action else
+            "Frame the featured product as the largest sharp object, centered horizontally between "
+            "20 and 60 percent of frame height, with its key details visible after a center crop. "
+            "Picture extends to every edge. Leave the top headline area and lower caption area clear. "
+        )
+        return (f"{action.rstrip('.')}. Objects-only studio photograph. No portraits, faces, torsos, drawn outlines, "
+                f"or comic treatment. {framing}"
+                "No extra words, watermarks, frames or borders.")
     direction = action.rstrip(".") if ILLUSTRATION_STYLE in action else f"{action.rstrip('.')}. {ILLUSTRATION_STYLE}"
     return (f"{direction}. Film still with stable character design, angular layered shapes, "
-            "deep midnight navy and teal with brass and rust accents. Compose the face, hands and hero prop "
-            "within the central 65 percent and above the lower third. Native 9:16 vertical composition, "
+            "deep midnight navy and teal with brass and rust accents. Keep faces, hands and the hero prop "
+            "within the central 65 percent of the width and between 20 and 60 percent of the frame height. "
+            "Leave the top badge area and the lower third clear of important details. Native 9:16 vertical composition, "
             "with picture details extending to every edge. Dramatic industrial or retail environment. "
             "No logos, letters, numerals, typography, watermarks or borders.")
 
 
 def _flux_image(prompt: str, account: str, token: str) -> Image.Image:
-    width, height = ILLUSTRATION_REQUEST_SIZE
     response = requests.post(f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{ILLUSTRATION_MODEL}",
                              headers={"Authorization": f"Bearer {token}"},
-                             files={"prompt": (None, prompt), "width": (None, str(width)),
-                                    "height": (None, str(height))}, timeout=(10, 45))
+                             json={"prompt": prompt}, timeout=(10, 45))
     response.raise_for_status()
     encoded = response.json()["result"]["image"]
     with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as source:
@@ -1410,22 +1427,42 @@ def _procedural_illustration(action: str, index: int) -> Image.Image:
     return image
 
 
-def _story_artwork(script: VideoScript, *, network: bool) -> tuple[list[Image.Image], list[dict]]:
-    account, token = (os.getenv(key, "").strip() for key in ("CF_ACCOUNT_ID", "CF_API_TOKEN"))
-    reason = (None if network and cloudflare_free_plan_confirmed() and account and token
-              else "offline render" if not network else "Workers Free plan or credentials unavailable")
+def _black_matte_box(image: Image.Image) -> tuple[int, int, int, int] | None:
+    luma = np.asarray(image.convert("L"))
+    # Accept a little encoder noise, but require the entire edge to be nearly black.
+    rows = np.flatnonzero(luma.max(axis=1) > 14)
+    cols = np.flatnonzero(luma.max(axis=0) > 14)
+    width, height = image.size
+    if not len(rows) or not len(cols):
+        return None
+    left, right = int(cols[0]), int(cols[-1]) + 1
+    top, bottom = int(rows[0]), int(rows[-1]) + 1
+    if (left == 0 and right == width and top == 0 and bottom == height
+            or right - left < width * .60 or bottom - top < height * .60):
+        return None
+    return left, top, right, bottom
+
+
+def _story_artwork(script: VideoScript, *, network: bool,
+                   indices: list[int] | None = None) -> tuple[list[Image.Image], list[dict]]:
+    account, token = cloudflare_credentials()
+    reason = None if network and account and token else "Cloudflare credentials missing" if network else "offline render"
     images, records = [], []
-    for i, shot in enumerate(script.storyboard):
+    for i in range(len(script.storyboard)) if indices is None else indices:
+        shot = script.storyboard[i]
         prompt = _illustration_prompt(shot.illustration_prompt)
-        cache_key = hashlib.sha256(f"{ILLUSTRATION_MODEL}:{ILLUSTRATION_REQUEST_SIZE}:{prompt}".encode()).hexdigest()
+        cache_key = hashlib.sha256(f"{ILLUSTRATION_MODEL}:{prompt}".encode()).hexdigest()
         cache = ILLUSTRATION_CACHE / f"{cache_key}.jpg"
         image = None
         provider = "procedural"
+        cached = False
+        failure = None
         if network and cache.is_file():
             try:
                 with Image.open(cache) as existing:
                     image = existing.convert("RGB")
                 provider = ILLUSTRATION_MODEL
+                cached = True
             except OSError:
                 pass
         if image is None and reason is None:
@@ -1447,48 +1484,265 @@ def _story_artwork(script: VideoScript, *, network: bool) -> tuple[list[Image.Im
                     staging.unlink(missing_ok=True)
             except (requests.RequestException, OSError, ValueError, TypeError, KeyError) as exc:
                 status = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
-                reason = f"Cloudflare HTTP {status}" if status is not None else type(exc).__name__
+                failure = f"Cloudflare HTTP {status}" if status is not None else type(exc).__name__
+                if status in {401, 403, 429} or not script.is_micro_story:
+                    reason = failure
         if image is None:
-            image = _procedural_illustration(shot.illustration_prompt, i)
+            image = _procedural_illustration(shot.illustration_prompt, i % 8)
+            if script.is_micro_story:
+                image = ImageEnhance.Color(ImageEnhance.Brightness(image).enhance(1.24)).enhance(1.24)
+        if script.is_micro_story:
+            if box := _black_matte_box(image):
+                image = image.crop(box)
         images.append(ImageOps.fit(image, SHORTS_SIZE, Image.Resampling.LANCZOS))
-        records.append({"illustration_prompt": prompt, "provider": provider,
-                        "fallback_reason": reason if provider == "procedural" else None})
+        records.append({"illustration_prompt": prompt, "provider": provider, "cached": cached,
+                        "fallback_reason": (reason or failure) if provider == "procedural" else None})
     return images, records
 
 
-def _local_story_art(script: VideoScript) -> tuple[list[Image.Image], list[dict]] | None:
-    topic = script.topic.casefold()
+def _pexels_clip(query: str, key: str, path: Path, seconds: float, used: set[int]) -> dict | None:
+    response = requests.get("https://api.pexels.com/v1/videos/search", headers={"Authorization": key},
+                            params={"query": query, "orientation": "portrait", "per_page": 10},
+                            timeout=(5, 12))
+    response.raise_for_status()
+    for clip in response.json()["videos"]:
+        if clip["id"] in used or clip["duration"] < seconds:
+            continue
+        candidates = [file for file in clip["video_files"]
+                      if file.get("file_type") == "video/mp4" and (file.get("width") or 0) >= 1080
+                      and (file.get("height") or 0) >= 1920 and file["height"] > file["width"]]
+        for file in sorted(candidates, key=lambda item: item["width"] * item["height"]):
+            url = urlsplit(file["link"])
+            if url.scheme != "https" or url.hostname not in {"videos.pexels.com", "www.pexels.com", "player.vimeo.com"}:
+                continue
+            try:
+                with requests.get(file["link"], stream=True, timeout=(5, 15)) as media:
+                    media.raise_for_status()
+                    total = 0
+                    with path.open("wb") as output:
+                        for block in media.iter_content(256 * 1024):
+                            total += len(block)
+                            if total > 96 * 1024 * 1024:
+                                raise ValueError("Stock clip exceeds the download limit")
+                            output.write(block)
+                video = next(stream for stream in probe_media(path)["streams"] if stream["codec_type"] == "video")
+                if (video["width"] < 1080 or video["height"] < 1920 or video["width"] >= video["height"]
+                        or float(video.get("duration") or clip["duration"]) < seconds):
+                    continue
+            except (OSError, ValueError, RuntimeError, StopIteration, subprocess.SubprocessError,
+                    requests.RequestException):
+                continue
+            used.add(clip["id"])
+            return {"provider": "Pexels", "video_query": query, "id": clip["id"], "url": clip["url"],
+                    "artist": clip.get("user", {}).get("name", ""), "width": video["width"], "height": video["height"]}
+    return None
+
+
+def _micro_stock_frames(path: Path, count: int) -> Iterator[Image.Image]:
+    width, height = SHORTS_SIZE
+    filters = (f"fps={FPS},scale={width}:{height}:force_original_aspect_ratio=increase,"
+               f"crop={width}:{height},setsar=1")
+    command = [ffmpeg_path(), "-v", "error", "-threads", "2", "-filter_threads", "2", "-i", str(path),
+               "-vf", filters, "-frames:v", str(count), "-an", "-threads", "1",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
+        assert decoder.stdout is not None
+        try:
+            matte = None
+            for index in range(count):
+                data = decoder.stdout.read(width * height * 3)
+                if len(data) != width * height * 3:
+                    raise ValueError("Stock clip ended before the cut")
+                image = Image.frombytes("RGB", SHORTS_SIZE, data)
+                if index == 0:
+                    matte = _black_matte_box(image)
+                yield ImageOps.fit(image.crop(matte), SHORTS_SIZE, Image.Resampling.BILINEAR) if matte else image
+            if decoder.wait():
+                raise ValueError("Stock clip could not be decoded")
+        finally:
+            if decoder.poll() is None:
+                decoder.kill()
+
+
+def _render_micro_story(script: VideoScript, directory: Path, network: bool,
+                        words: list[WordTiming] | None) -> list[Path]:
+    cuts = script.storyboard_frames
+    beat_cuts = np.cumsum([0, *(scene_frames(scene.duration_seconds) for scene in script.scenes)])
+    reveals = story_reveal_frames(script, words)
+    stage = Stage(*SHORTS_SIZE)
+    shade = Image.new("RGB", SHORTS_SIZE, (12, 16, 24))
+    vignette = _short_vignette(1100, 1740)
+    used, stocks, records = set(), {}, {}
+    key = os.getenv("PEXELS_API_KEY", "").strip() if network else ""
+
+    with TemporaryDirectory(prefix="broll-", dir=directory) as temporary:
+        for index, shot in enumerate(script.storyboard[1:-1], 1):
+            if not key or not shot.video_query:
+                continue
+            path = Path(temporary) / f"stock-{index}.mp4"
+            try:
+                record = _pexels_clip(shot.video_query, key, path, shot.duration_seconds, used)
+            except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+                response = getattr(exc, "response", None)
+                if response is not None and response.status_code in {401, 403, 429}:
+                    key = ""
+                continue
+            if record:
+                stocks[index], records[index] = path, record
+        indices = [index for index in range(len(script.storyboard)) if index not in stocks]
+        art, art_records = _story_artwork(script, network=network, indices=indices)
+        images = dict(zip(indices, art, strict=True))
+        records.update(zip(indices, art_records, strict=True))
+        opening_plate = Image.composite(shade, images[0], vignette)
+        clips = []
+
+        def frames(index: int, start: int, end: int, beat: int) -> Iterator[bytes]:
+            count = end - start
+            stock = _micro_stock_frames(stocks[index], count) if index in stocks else None
+            try:
+                for elapsed in range(count):
+                    absolute = start + elapsed
+                    source = next(stock) if stock is not None else images[index]
+                    motion = "zoom-out" if index % 2 else "zoom-in"
+                    progress = elapsed / (count - 1)
+                    art = _ken_burns(source, SHORTS_SIZE, progress, motion, strength=.18 if index % 3 == 0 else .10)
+                    image = Image.composite(shade, art, vignette)
+                    active = next(((onset, slot) for onset, slot in reversed(reveals[beat])
+                                   if 0 <= absolute - onset < FPS), None)
+                    if active:
+                        onset, slot = active
+                        callout = script.scenes[beat].chart_data["callouts"][slot]
+                        pulse = _ease((absolute - onset + 1) / 8)
+                        y = 270 + round(42 * (1 - pulse))
+                        draw = ImageDraw.Draw(image, "RGBA")
+                        draw.rounded_rectangle((stage.center - 320, y - 85, stage.center + 320, y + 85),
+                                               radius=37, fill=(9, 20, 32, 235), outline="#54F5EE", width=3)
+                        paint_text(draw, (stage.center - 292, y - 72, stage.center + 292, y + 70),
+                                   callout["amount"], 92, "#FFE35B", lines=1, center=True)
+                    if absolute >= cuts[-1] - 15:
+                        image = Image.blend(image, opening_plate, _ease((absolute - cuts[-1] + 15) / 14))
+                    yield image.tobytes()
+                if stock is not None:
+                    next(stock, None)
+            finally:
+                if stock is not None:
+                    stock.close()
+
+        for index, (start, end) in enumerate(zip(cuts, cuts[1:])):
+            beat = bisect_right(beat_cuts, start) - 1
+            scene = script.scenes[beat]
+            path = directory / f"shot_{index:02d}.mp4"
+            try:
+                clip = render_scene(scene, path, source_frames=frames(index, start, end, beat))
+            except (ValueError, BrokenPipeError):
+                if index not in stocks:
+                    raise
+                stocks.pop(index)
+                fallback, provenance = _story_artwork(script, network=network, indices=[index])
+                images[index], records[index] = fallback[0], dict(provenance[0], stock_error="decode failed")
+                clip = render_scene(scene, path, source_frames=frames(index, start, end, beat))
+            clips.append(clip)
+    (directory / "visual_plan.json").write_text(json.dumps({
+        "logos": {}, "photo_credits": [], "pattern_interrupt_frames": cuts[:-1],
+        "callout_reveal_frames": [[frame, script.scenes[beat].chart_data["callouts"][slot]["amount"]]
+                                  for beat, events in enumerate(reveals) for frame, slot in events],
+        "storyboard": [dict(records[index], start_frame=start, frames=end - start)
+                       for index, (start, end) in enumerate(zip(cuts, cuts[1:]))],
+    }, indent=2), encoding="utf-8")
+    return clips
+
+
+def _storyboard_asset_key(topic: str) -> str | None:
+    topic = topic.casefold()
+    if topic == COSTCO_TOPIC.casefold():
+        return "costco-hot-dog"
     if "rolex" in topic and "fewer watches" in topic:
-        name, framing = "rolex", (.55, .50, .50, .50, .54, .75, .37, .52)
-    elif "starbucks" in topic and "latte" in topic and re.search(r"\$7\b", topic):
-        name, framing = "starbucks", (.54, .50, .52, .50, .56, .70, .54, .64)
-    elif "ferrari" in topic and "celebrities" in topic:
-        name, framing = "ferrari-f80", (.48, .5, .5, .50, .50, .5, .5, .50)
-    else:
-        return None
-    paths = [LOCAL_STORYBOARDS / name / f"shot-{index + 1:02d}.jpg" for index in range(len(script.storyboard))]
+        return "rolex"
+    if "starbucks" in topic and "latte" in topic and re.search(r"\$7\b", topic):
+        return "starbucks"
+    if "ferrari" in topic and "celebrities" in topic:
+        return "ferrari-f80"
+    return None
+
+
+def _local_story_art(name: str, shot_count: int) -> tuple[list[Image.Image], list[dict]] | None:
+    paths = [LOCAL_STORYBOARDS / name / f"shot-{index + 1:02d}.jpg" for index in range(shot_count)]
     if not all(path.is_file() for path in paths):
         return None
     images, records = [], []
-    for shot, path, center in zip(script.storyboard, paths, framing, strict=True):
+    for path in paths:
         with Image.open(path) as image:
-            images.append(ImageOps.fit(image.convert("RGB"), SHORTS_SIZE, Image.Resampling.LANCZOS,
-                                       centering=(center, .5)))
-        records.append({"illustration_prompt": shot.illustration_prompt, "provider": "local-editorial",
+            images.append(ImageOps.fit(image.convert("RGB"), SHORTS_SIZE, Image.Resampling.LANCZOS))
+        records.append({"provider": "local-editorial",
                         "asset": f"assets/storyboards/{name}/{path.name}", "fallback_reason": None})
     return images, records
 
 
-def _short_vignette() -> Image.Image:
+def _short_vignette(fade_start: int = 1200, fade_end: int = 1919) -> Image.Image:
     width, height = SHORTS_SIZE
-    progress = np.clip((np.arange(height) - 1150) / (height - 1 - 1150), 0, 1)
+    progress = np.clip((np.arange(height) - fade_start) / (fade_end - fade_start), 0, 1)
     alpha = progress * progress * (3 - 2 * progress) * .75
     return Image.fromarray(np.uint8(np.rint(alpha * 255)).reshape(-1, 1)).resize((width, height))
 
 
-def _story_frame(script: VideoScript, beat: int, local: int, absolute: int, images: list[Image.Image],
+def _price_breakdown_overlay(draw: ImageDraw.ImageDraw, stage: Stage, frame: int, headline_end: int,
+                             breakdown: list[tuple[int, dict, float]]) -> None:
+    left, right = stage.left, stage.right
+    if frame < headline_end:
+        draw.rounded_rectangle((left, 173, right, 377), radius=26, fill=(15, 27, 22, 230))
+        paint_text(draw, (left+20, 195, right-20, 276), "$7 LATTE", 96, "#FAF2DF", lines=1, center=True)
+        paint_text(draw, (left+20, 281, right-20, 349), "LESS THAN $1 LEFT", 68, "#ABE6B7", lines=1, center=True)
+        return
+    current = next((callout for onset, callout, _ in reversed(breakdown) if frame >= onset), None)
+    if current is None:
+        return
+    draw.rounded_rectangle((left, 169, right, 393), radius=30, fill=(12, 32, 25, 243))
+    payoff = current is breakdown[-1][1]
+    accent = "#B8F0C7" if payoff else "#FFDA9D"
+    paint_text(draw, (left+28, 186, right-28, 257), current["amount"], 100, accent, lines=1)
+    paint_text(draw, (left+28, 265, right-28, 324), current["label"].upper(), 63, "#FAF2DF", lines=1)
+    x = left + 29
+    track_width = right - left - 58
+    draw.rounded_rectangle((x, 343, x+track_width, 374), radius=8, fill="#41564C")
+    for (start, _, fraction), color in zip(breakdown, ("#CA9568", "#DABB80", "#A9AB76", "#B8F0C7"), strict=True):
+        width = round(track_width * fraction)
+        visible = round(width * _ease((frame - start + 1) / 12)) if frame >= start else 0
+        if visible:
+            draw.rectangle((x, 344, x+visible-1, 373), fill=color)
+        x += width
+
+
+def _story_comparison_overlay(draw: ImageDraw.ImageDraw, stage: Stage, frame: int,
+                              headline_end: int, heading: tuple[str, str],
+                              comparison: list[tuple[int, dict]]) -> None:
+    left, right = stage.left, stage.right
+    if frame < headline_end:
+        draw.rounded_rectangle((left, 173, right, 377), radius=26, fill=(15, 25, 25, 231))
+        paint_text(draw, (left+20, 195, right-20, 276), heading[0], 95, "#FAF2DF", lines=1, center=True)
+        paint_text(draw, (left+20, 281, right-20, 349), heading[1], 70, "#FFDA9D", lines=1, center=True)
+        return
+    disclosed = [callout for onset, callout in comparison if frame >= onset]
+    if not disclosed:
+        return
+    if len(disclosed) == 1:
+        left, right = stage.center - 208, stage.center + 208
+    draw.rounded_rectangle((left, 174, right, 378), radius=28, fill=(15, 25, 25, 240))
+    width = (right - left) // len(disclosed)
+    for index, callout in enumerate(disclosed):
+        start = left + index * width
+        if index:
+            draw.line((start, 218, start, 332), fill="#65746E", width=2)
+        paint_text(draw, (start+20, 196, start+width-20, 286), callout["amount"],
+                   100, "#FFDA9D" if index == 0 else "#B8F0C7", lines=1, center=True)
+        paint_text(draw, (start+20, 289, start+width-20, 349), callout["label"].upper(),
+                   61, "#F9F3E5", lines=1, center=True)
+
+
+def _story_frame(script: VideoScript, beat: int, absolute: int, images: list[Image.Image],
                  cuts: list[int], reveals: list[tuple[int, int]], vignette: Image.Image,
-                 black: Image.Image, particles: list[tuple], opening: Image.Image | None) -> Image.Image:
+                 shadow: Image.Image, particles: list[tuple], opening: Image.Image | None,
+                 breakdown: list[tuple[int, dict, float]] | None = None,
+                 comparison: tuple[tuple[str, str], list[tuple[int, dict]]] | None = None) -> Image.Image:
     index = bisect_right(cuts, absolute) - 1
     elapsed = absolute - cuts[index]
     phase = elapsed / (cuts[index + 1] - cuts[index])
@@ -1497,15 +1751,17 @@ def _story_frame(script: VideoScript, beat: int, local: int, absolute: int, imag
     motion = PHOTO_MOTIONS[index % len(PHOTO_MOTIONS)]
     if index == 0:
         art = _ken_burns(images[0], SHORTS_SIZE, min(1, elapsed / (FPS * .28)), "zoom-in", strength=.15)
+    elif breakdown is not None or comparison is not None:
+        art = _ken_burns(images[index], SHORTS_SIZE, phase, motion, strength=.065)
     else:
         art = _ken_burns(images[index], SHORTS_SIZE, sweep, motion, strength=.13)
-    if index > 1 and elapsed < 6:
+    if breakdown is None and comparison is None and index > 1 and elapsed < 6:
         blend = _ease((elapsed + 1) / 6)
         outgoing = _ken_burns(images[index - 1], SHORTS_SIZE, .88, "pan-right", strength=.15)
         art = Image.blend(outgoing, art, blend)
 
     stage = Stage(*SHORTS_SIZE)
-    image = Image.composite(black, art, vignette)
+    image = Image.composite(shadow, art, vignette)
     draw = ImageDraw.Draw(image, "RGBA")
     seconds = absolute / FPS
     for x, y, radius, speed, drift in particles:
@@ -1516,23 +1772,30 @@ def _story_frame(script: VideoScript, beat: int, local: int, absolute: int, imag
         draw.ellipse(bounds, fill=(255, 220, 133, alpha//2), outline=(255, 222, 146, alpha), width=1)
     scene = script.scenes[beat]
     chart = scene.chart_data
-    left, right, y = stage.left, stage.right, stage.y
     active = next(((onset, slot) for onset, slot in reversed(reveals) if onset <= absolute), None)
-    if active:
+    headline_end = scene_frames(script.scenes[0].duration_seconds)
+    if breakdown is not None:
+        _price_breakdown_overlay(draw, stage, absolute, headline_end, breakdown)
+    elif comparison is not None and (beat < 4 or not active):
+        heading, entries = comparison
+        _story_comparison_overlay(draw, stage, absolute, headline_end, heading, entries)
+    elif active:
         onset, slot = active
         callout = chart["callouts"][slot]
         enter = _ease((absolute - onset + 1) / 8)
-        lift = round(15 * (1 - enter))
+        y = 260 + round(12 * (1 - enter))
         gold = _mix((162, 124, 73), (255, 223, 159), enter)
-        paint_text(draw, (left, y(.595)+lift, right, y(.638)+lift),
-                   callout["amount"], 126, gold, lines=1, center=True)
-        paint_text(draw, (left, y(.643)+lift, right, y(.671)+lift),
-                   callout["label"].upper(), 48, "#F9F3E5", lines=1, center=True)
-        paint_text(draw, (left, y(.680), right, y(.700)), chart["source_note"], 34, "#FFFFFF", center=True)
-    follow = local - scene_frames(SHORT_FOLLOW_OFFSET)
-    if beat == SHORT_FOLLOW_BEAT and 0 <= follow < FPS:
-        paint_text(draw, (left, y(.792), right, y(.823)), "Follow @MetricFlowHQ", 40, "#E3DAC8",
-                   lines=1, center=True)
+        label = callout["label"].upper()
+        amount_style = fit_text_to_box(callout["amount"], 750, 92, 120, 1)
+        label_style = fit_text_to_box(label, 750, 57, 64, 1)
+        half_width = (max(amount_style.width, label_style.width) + 76) // 2
+        left, right = stage.center - half_width, stage.center + half_width
+        draw.rounded_rectangle((left, y - 90, right, y + 90), radius=35, fill=(12, 15, 24, 231),
+                               outline=(255, 223, 159, 160), width=2)
+        paint_text(draw, (left, y - 78, right, y + 14), callout["amount"], amount_style.size,
+                   gold, lines=1, center=True)
+        paint_text(draw, (left, y + 15, right, y + 72), label, label_style.size,
+                   "#F9F3E5", lines=1, center=True)
     if opening is not None and absolute >= cuts[-1] - 28:
         image = Image.blend(image, opening, _ease((absolute - (cuts[-1] - 28)) / 27))
     return image
@@ -1540,8 +1803,9 @@ def _story_frame(script: VideoScript, beat: int, local: int, absolute: int, imag
 
 def _render_storyboard(script: VideoScript, directory: Path, network: bool,
                        words: list[WordTiming] | None) -> list[Path]:
-    local_art = _local_story_art(script)
-    if local_art is not None and not (network and cloudflare_free_plan_confirmed()):
+    asset_key = _storyboard_asset_key(script.topic)
+    local_art = _local_story_art(asset_key, len(script.storyboard)) if asset_key else None
+    if local_art is not None and not network:
         images, records = local_art
     else:
         images, records = _story_artwork(script, network=network)
@@ -1551,25 +1815,99 @@ def _render_storyboard(script: VideoScript, directory: Path, network: bool,
                 if record["provider"] == "procedural":
                     images[index] = local_images[index]
                     records[index] = dict(local_records[index], fallback_reason=record["fallback_reason"])
+    photo_credits = []
+    if script.uses_comparison_edit and asset_key in {"rolex", "ferrari-f80", "costco-hot-dog"}:
+        photos = LOCAL_STORYBOARDS.parent / "photos"
+        if asset_key == "rolex":
+            hero = photos / "how-rolex-makes-billions-selling-fewer-watches-every-year" / "122224235_hook.jpg"
+            credit = {"title": "Rolex Datejust 16013.jpg", "artist": "anna2005", "license": "CC0",
+                      "url": "https://commons.wikimedia.org/wiki/File:Rolex_Datejust_16013.jpg",
+                      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/"}
+        elif asset_key == "ferrari-f80":
+            hero = photos / "ferrari-f80" / "mugello.jpg"
+            credit = {"title": "FerrariF80.jpg", "artist": "Pauls.127", "license": "CC0",
+                      "url": "https://commons.wikimedia.org/wiki/File:FerrariF80.jpg",
+                      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/"}
+        else:
+            hero = photos / "costco-hot-dog" / "hamamatsu.jpg"
+            credit = {"title": "Costco combo in Hamamatsu, Japan", "artist": "Saimmx", "license": "CC0",
+                      "url": "https://commons.wikimedia.org/wiki/File:20251023_171645_Hamamatsu_Costco_Hot_Dog_and_drink.jpg",
+                      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/"}
+        if hero.is_file():
+            with Image.open(hero) as source:
+                opener = ImageOps.fit(ImageOps.exif_transpose(source).convert("RGB"), SHORTS_SIZE,
+                                      Image.Resampling.LANCZOS)
+            for index in (0, len(images) - 1):
+                images[index] = opener
+                records[index] = {"provider": "Wikimedia Commons", "asset": credit["url"], "fallback_reason": None}
+            photo_credits.append(credit)
+    if asset_key == "ferrari-f80" and not script.uses_comparison_edit:
+        # Keep the hands in the envelope shot clear of the caption pill.
+        width, height = SHORTS_SIZE
+        scale = 1.30
+        inset = (width - width / scale) / 2
+        images[5] = images[5].resize(SHORTS_SIZE, Image.Resampling.LANCZOS,
+                                     box=(inset, 0, width - inset, height / scale))
     cuts = script.storyboard_frames
     reveals = story_reveal_frames(script, words)
+    breakdown = None
+    if script.uses_latte_edit:
+        events = [(frame, script.scenes[beat].chart_data["callouts"][slot])
+                  for beat, changes in enumerate(reveals) if beat
+                  for frame, slot in changes]
+        total = sum(float(callout["amount"][1:].replace(",", "")) for _, callout in events)
+        breakdown = [(frame, callout, float(callout["amount"][1:].replace(",", "")) / total)
+                     for frame, callout in events]
+    comparison = None
+    if script.uses_comparison_edit:
+        headings = {
+            "rolex": ("FEWER WATCHES", "$13B IN ESTIMATED SALES"),
+            "ferrari-f80": ("$3.9M FERRARI", "SOLD OUT BEFORE REVEAL"),
+            "costco-hot-dog": ("NEW DRINK OPTION", "STILL $1.50"),
+        }
+        reviewed = REVIEWED_SHORTS.get(script.topic.casefold())
+        if heading := (reviewed.heading if reviewed else headings.get(asset_key)):
+            entries = [(frame, script.scenes[beat].chart_data["callouts"][slot])
+                       for beat in (1, 2) for frame, slot in reveals[beat]]
+            comparison = (heading, entries)
     images[0] = ImageEnhance.Contrast(ImageEnhance.Brightness(images[0]).enhance(1.22)).enhance(1.10)
-    vignette = _short_vignette()
-    black = Image.new("RGB", SHORTS_SIZE)
+    if PRODUCT_PHOTO_STYLE in script.storyboard[0].illustration_prompt:
+        # Lift the studio blacks enough to retain the backdrop at the frame edges.
+        studio_floor = [12 + round(level * 243 / 255) for level in range(256)]
+        images = [image.point(studio_floor * 3) for image in images]
+    if breakdown is not None or comparison is not None:
+        width, height = SHORTS_SIZE
+        shift = 144
+        blend_height = 180
+        mask = Image.new("L", (width, height - shift), 255)
+        feather = Image.linear_gradient("L").rotate(180).resize((width, blend_height))
+        mask.paste(feather, (0, height - shift - blend_height))
+        raised = []
+        for image in images:
+            # Reframe the subject above the rail and feather into the original backdrop.
+            plate = image.filter(ImageFilter.GaussianBlur(25))
+            plate.paste(image.crop((0, shift, width, height)), (0, 0), mask)
+            raised.append(plate)
+        images = raised
+    vignette = _short_vignette(1050, 1550)
+    # Keep a dark floor so encoding preserves detail in nearly black source art.
+    shadow = Image.new("RGB", SHORTS_SIZE, (12, 14, 21))
     rng = np.random.default_rng(2411)
     particles = [(rng.uniform(80, 1010), rng.uniform(0, 850), rng.choice([2, 3, 5]),
                   rng.uniform(22, 64), rng.uniform(0, math.tau)) for _ in range(10)]
-    opening = _story_frame(script, 0, 0, 0, images, cuts, reveals[0], vignette, black, particles, None)
+    if breakdown is not None or comparison is not None:
+        particles = []
+    opening = _story_frame(script, 0, 0, images, cuts, [], vignette, shadow, particles, None, breakdown, comparison)
     clips, start = [], 0
     for beat, scene in enumerate(script.scenes):
         count = scene_frames(scene.duration_seconds)
-        frames = (_story_frame(script, beat, frame, start + frame, images, cuts, reveals[beat],
-                               vignette, black, particles, opening).tobytes()
+        frames = (_story_frame(script, beat, start + frame, images, cuts, reveals[beat],
+                               vignette, shadow, particles, opening, breakdown, comparison).tobytes()
                   for frame in range(count))
         clips.append(render_scene(scene, directory / f"scene_{beat:02d}.mp4", source_frames=frames))
         start += count
     (directory / "visual_plan.json").write_text(json.dumps({
-        "logos": {}, "photo_credits": [], "pattern_interrupt_frames": cuts[:-1],
+        "logos": {}, "photo_credits": photo_credits, "pattern_interrupt_frames": cuts[:-1],
         "camera_reversal_frames": [(a + b) // 2 for a, b in zip(cuts, cuts[1:])],
         "callout_reveal_frames": [[frame, script.scenes[index].chart_data["callouts"][slot]["amount"]]
                                   for index, events in enumerate(reveals) for frame, slot in events],
@@ -2046,6 +2384,8 @@ def render_script(script: VideoScript, directory: Path, mode: str = "shorts",
                   *, fetch_logos: bool = False, words: list[WordTiming] | None = None) -> list[Path]:
     if mode == "shorts" and script.storyboard:
         directory.mkdir(parents=True, exist_ok=True)
+        if script.is_micro_story:
+            return _render_micro_story(script, directory, fetch_logos, words)
         return _render_storyboard(script, directory, fetch_logos, words)
     brands, shots, plan = plan_render(script, fetch_logos=fetch_logos, words=words, mode=mode)
     directory.mkdir(parents=True, exist_ok=True)

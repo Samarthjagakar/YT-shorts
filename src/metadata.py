@@ -6,12 +6,15 @@ import json
 import os
 import re
 from datetime import date, datetime, time, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from .consumer_pack import LOUIS_VUITTON_TOPIC, STORIES as CONSUMER_STORIES, consumer_position, consumer_topic
 from .dashboard import write_dashboard
+from .hooks import title_options
 from .launch_pack import STORIES, get_story
+from .reviewed_shorts import REVIEWED_SHORTS
 from .runtime import FPS, chapter_timestamp
 from .week_two import get_week_two
 from .scriptwriter import VideoScript
@@ -49,6 +52,11 @@ WEEK_TITLES = {
 
 def topic_key(topic: str) -> str:
     return (consumer_topic(topic) or " ".join(topic.split())).casefold()
+
+
+def upload_receipt_path(root: Path, topic: str, mode: str) -> Path:
+    key = sha256(topic_key(topic).encode("utf-8")).hexdigest()[:24]
+    return root / ".youtube_uploads" / f"{key}-{mode}.json"
 
 
 def read_topics(path: Path) -> list[str]:
@@ -159,7 +167,8 @@ def photo_credit_text(credits: list[dict]) -> str:
 
 
 def make_metadata(script: VideoScript, video: Path, root: Path, mode: str, day: int,
-                  start: date, voice: str, verification: dict, photo_credits: list[dict] | None = None) -> dict:
+                  start: date, voice: str, verification: dict, photo_credits: list[dict] | None = None,
+                  *, stock_credits: list[dict] | None = None) -> dict:
     points = _chart_points(script)
     title, tags = _title_and_tags(script, points)
     highlights = [points[index] for index in sorted({0, len(points) // 2, len(points) - 1})] if points else []
@@ -183,15 +192,20 @@ def make_metadata(script: VideoScript, video: Path, root: Path, mode: str, day: 
     battle = get_battle(script.topic)
     refs = list(script.sources) or (list(story.sources) if story else list(battle.source_urls) if battle and live else [])
     if script.is_retention_short:
-        title = consumer.title if consumer else script.topic.strip()
+        reviewed = REVIEWED_SHORTS.get(script.topic.casefold())
+        title = reviewed.title if reviewed else consumer.title if consumer else script.topic.strip()
         if "ferrari" in script.topic.casefold() and "celebrities" in script.topic.casefold():
-            title = "The €3.6 Million Ferrari That Sold Out Before Its Reveal"
+            title = "The $3.9 Million Ferrari That Sold Out Before Its Reveal"
             tags = ["Ferrari", "Ferrari F80", "supercars", "limited edition", "MetricFlow"]
         title = re.sub(r"#\s*", "", title)[:100]
         points = [f"{callout['amount']} · {callout['label']}" for scene in script.scenes
                   for callout in scene.chart_data["callouts"]]
-        scope = list(dict.fromkeys(scene.chart_data["source_note"] for scene in script.scenes))
-        description = "\n".join((script.hook, *scope, "", *points))
+        if script.description:
+            description = script.description
+            note = ""
+        else:
+            scope = list(dict.fromkeys(scene.chart_data["source_note"] for scene in script.scenes))
+            description = "\n".join((script.hook, *scope, "", *points))
         editorial = editorial_fields(script.topic, title)
         refs = list(script.sources)
     if script.chapters:
@@ -204,14 +218,26 @@ def make_metadata(script: VideoScript, video: Path, root: Path, mode: str, day: 
             f"{chapter_timestamp(start // FPS)} {chapter}" for chapter, start, _ in script.chapter_frames)
         if not live:
             note = "\n\nOffline verification draft with procedural narration."
+    if script.title_drafts:
+        title = script.title_drafts[0]
+        editorial.update(zip(("title_a", "title_b", "title_c"), script.title_drafts, strict=True))
+        if not live:
+            note = "\n\nOffline verification draft with procedural narration."
+    elif mode == "shorts" and script.hook_options:
+        subject = consumer.brand if consumer else story.brands[0] if story else title
+        editorial.update(zip(("title_a", "title_b", "title_c"), title_options(title, script.hook, subject), strict=True))
     if refs:
         description += "\n\nSources\n" + "\n".join(refs)
     description += photo_credit_text(photo_credits or [])
+    if stock_credits:
+        description += "\n\nStock video by Pexels contributors\n" + "\n".join(
+            f"{clip['artist'] or 'Pexels'} · {clip['url']}" for clip in stock_credits)
     description += note + ("\n\n#Shorts #TechBusiness #Finance" if mode == "shorts" else "\n\n#TechBusiness #Finance")
     thumbnail = video.with_name(THUMBNAIL)
     return {
         "topic": script.topic, "mode": mode, "title": title, "description": description,
         **editorial,
+        **({"opening_hook": script.hook, "hook_options": script.to_dict()["hook_options"]} if script.hook_options else {}),
         "tags": tags, "key_data_points": points, "source_urls": refs, "day": day,
         "scheduled_at_ist": (consumer_slot(script.topic) if consumer
                              else week_one_slot(day) if get_story(script.topic) and 2 <= day <= 7
@@ -222,13 +248,21 @@ def make_metadata(script: VideoScript, video: Path, root: Path, mode: str, day: 
         "metadata_file": (video.parent / "metadata.json").relative_to(root).as_posix(),
         THUMBNAIL_COLUMN: thumbnail.relative_to(root).as_posix() if thumbnail.is_file() else "",
         "photo_credits": photo_credits or [],
+        **({"stock_credits": stock_credits} if stock_credits else {}),
         "verification": verification,
     }
 
 
 def read_completed(root: Path) -> list[dict]:
     rows = []
-    for path in sorted(root.glob("*/metadata.json")):
+    directories = sorted(path for path in root.iterdir() if path.is_dir()) if root.is_dir() else []
+    for directory in directories:
+        # New renders and previews live below the topic folder, alongside any legacy export.
+        for slot in ("shorts", "long", "preview", "render"):
+            child = directory / slot
+            if child.is_dir() and child.resolve().parent == directory.resolve():
+                directories.append(child)
+        path = directory / "metadata.json"
         try:
             item = json.loads(path.read_text(encoding="utf-8"))
             video = resolve_video_path(root, Path(item["video_file"]))
@@ -259,7 +293,8 @@ def write_upload_sheet(root: Path) -> None:
     launch = [latest.get((topic_key(story.topic), "shorts")) for story in STORIES]
     queue = queued_days()
     selected = ([*launch, *(row for (topic, _), row in latest.items() if topic in queue or consumer_topic(topic)
-                            or row.get("youtube_video_id") or row.get("daily_queue"))]
+                            or row.get("youtube_video_id") or row.get("daily_queue")
+                            or (row.get("hook_options") and row["status"] != "offline_draft"))]
                 if all(row and row["status"] != "offline_draft" for row in launch) else latest.values())
     if any(row["script_source"] == "consumer-reviewed" for row in selected):
         selected = [row for row in selected if row["status"] != "offline_draft"]

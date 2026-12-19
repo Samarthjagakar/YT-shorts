@@ -15,7 +15,9 @@ from dotenv import load_dotenv
 from .consumer_pack import (LOUIS_VUITTON_TOPIC, SCENE_IMAGE_QUERIES, STORIES as CONSUMER_STORIES,
                             SUBSCRIBE_LINE, TARGET_SECONDS, consumer_topic)
 from .documentary import ROLEX_CHAPTERS, ROLEX_SHORT_QUERIES, ROLEX_SOURCES
+from .hooks import FORMULAS, HOOK_LIMIT, HookOption, estimate_hook_seconds, rank_hooks, repeats_title, score_hook
 from .launch_pack import get_story
+from .reviewed_shorts import REVIEWED_SHORTS, ReviewedShort
 from .week_two import get_week_two
 from .runtime import FPS, scene_frames
 from .week1 import get_battle
@@ -24,14 +26,24 @@ EXPLAINER_VISUALS = {"live_counter", "cost_breakdown", "wealth_race", "scale_sho
 DOCUMENTARY_VISUALS = {"documentary_photo", "evidence_card", "documentary_graphic"}
 SHORT_VISUAL = "price_short"
 STORY_VISUAL = "story_short"
+MICRO_STORY = "micro_story"
+MICRO_BEATS = (2.0, 4.0, 10.0, 6.0)
+MICRO_SHOTS = (120, 120, 120, 100, 100, 100, 100, 100, 100, 120, 120, 120)
+MICRO_STYLE = "bright vibrant lighting, cinematic action close-up, expressive character emotion, no text"
+BANNED_NARRATION = re.compile(r"\b(?:estimat(?:e|es|ed|ing|ions?)|revenues?|distribution|partners?|company[-\s]wide|margins?)\b", re.I)
+COSTCO_TOPIC = "Costco Changed Its $1.50 Hot Dog Combo"
 ILLUSTRATION_STYLE = "editorial dark-mode vector illustration, dramatic rim lighting, high contrast, no text"
+PRODUCT_PHOTO_STYLE = "photorealistic luxury product photography, realistic metal and glass, soft studio light"
 SHORT_HOOK_SECONDS = 1.8
 SHORT_BEAT_SECONDS = (SHORT_HOOK_SECONDS, 4.2, 6.0, 5.0, 5.0)
 LEGACY_SHORT_BEAT_SECONDS = (2.5, 3.5, 6.0, 5.0, 5.0)
 SHORT_DOLLARS = re.compile(r"\$(?:[1-9]\d{0,2}(?:,\d{3})+|0|[1-9]\d*)(?:\.\d{2})?(?![,.]?\w)")
 SHORT_CONNECTORS = ("so", "which means", "that's why", "because")
 SHORT_WORD = re.compile(r"\$[\d,.]+|[^\W_]+(?:['\u2019-][^\W_]+)*")
-VISUALS = {SHORT_VISUAL, STORY_VISUAL, "hook_title", "bar_chart_race", "kpi_split", "consumer_price"} | EXPLAINER_VISUALS | DOCUMENTARY_VISUALS
+STORY_LOOP = "It explains why"
+STORY_DOLLARS = re.compile(r"(?<!\$)\$\d+(?:[,.]\d+)*(?![\w$])")
+DUPLICATE_DOLLARS = re.compile(r"\$\s*\$|\bUSD\s*\$|\$\d[\d,.]*(?:\s+(?:million|billion|trillion))?\s+dollars\b", re.I)
+VISUALS = {SHORT_VISUAL, STORY_VISUAL, MICRO_STORY, "hook_title", "bar_chart_race", "kpi_split", "consumer_price"} | EXPLAINER_VISUALS | DOCUMENTARY_VISUALS
 DOCUMENTARY_CHAPTERS = 7
 SCENES_PER_CHAPTER = 10
 DOCUMENTARY_MIN_SCENES = 68
@@ -58,7 +70,7 @@ def _valid_query(query: Any) -> bool:
 
 def _styled_illustration(prompt: str) -> str:
     prompt = prompt.strip()
-    if ILLUSTRATION_STYLE.casefold() in prompt.casefold():
+    if any(style in prompt.casefold() for style in (ILLUSTRATION_STYLE, PRODUCT_PHOTO_STYLE, MICRO_STYLE)):
         return prompt
     return f"{prompt.rstrip('.')}. {ILLUSTRATION_STYLE}."
 
@@ -136,17 +148,26 @@ class ShortCut:
 class IllustrationShot:
     illustration_prompt: str
     duration_seconds: float
+    video_query: str = ""
 
     @classmethod
-    def from_dict(cls, raw: Any, index: int) -> "IllustrationShot":
-        if (not isinstance(raw, dict) or raw.keys() != {"illustration_prompt", "duration_seconds"}
+    def from_dict(cls, raw: Any, index: int, *, micro: bool = False) -> "IllustrationShot":
+        fields = {"illustration_prompt", "duration_seconds"}
+        if (not isinstance(raw, dict) or not fields <= raw.keys() <= fields | ({"video_query"} if micro else set())
                 or not isinstance(raw["illustration_prompt"], str)
                 or not 30 <= len(raw["illustration_prompt"].strip()) <= 900
-                or type(raw["duration_seconds"]) not in (int, float)
-                or not (2.5 <= raw["duration_seconds"] <= 3.5
-                        or index == 0 and raw["duration_seconds"] == SHORT_HOOK_SECONDS)):
-            raise ScriptValidationError("Storyboard shots need a specific prompt and a 2.5–3.5s duration (1.8s opener)")
-        return cls(_styled_illustration(raw["illustration_prompt"]), raw["duration_seconds"])
+                or type(raw["duration_seconds"]) not in (int, float)):
+            raise ScriptValidationError("Storyboard shots need a specific prompt and a numeric duration")
+        duration = raw["duration_seconds"]
+        query = raw.get("video_query", "")
+        if micro:
+            if not 1.5 <= duration <= 2 or (query != "" and not _valid_query(query)):
+                raise ScriptValidationError("Micro-story shots need 1.5–2s cuts and optional stock search terms")
+            prompt = f"{raw['illustration_prompt'].strip().removesuffix('.').removesuffix(MICRO_STYLE).rstrip('. ')}. {MICRO_STYLE}."
+            return cls(prompt, duration, query.strip())
+        if not (2.5 <= duration <= 3.5 or index == 0 and duration == SHORT_HOOK_SECONDS):
+            raise ScriptValidationError("Storyboard shots need a 2.5–3.5s duration (1.8s opener)")
+        return cls(_styled_illustration(raw["illustration_prompt"]), duration)
 
 
 # The first cut in each row starts at the corresponding narration beat.
@@ -171,6 +192,14 @@ class VideoScript:
     chapters: tuple[Chapter, ...] = ()
     sources: tuple[str, ...] = ()
     storyboard: tuple[IllustrationShot, ...] = ()
+    recurring_character: str = ""
+    description: str = ""
+    hook_options: tuple[HookOption, ...] = ()
+    title_drafts: tuple[str, ...] = ()
+
+    @property
+    def is_micro_story(self) -> bool:
+        return bool(self.scenes) and self.scenes[0].visual_type == MICRO_STORY
 
     @property
     def is_price_short(self) -> bool:
@@ -178,7 +207,19 @@ class VideoScript:
 
     @property
     def is_retention_short(self) -> bool:
-        return self.is_price_short or (bool(self.scenes) and self.scenes[0].visual_type == STORY_VISUAL)
+        return self.is_micro_story or self.is_price_short or (bool(self.scenes) and self.scenes[0].visual_type == STORY_VISUAL)
+
+    @property
+    def uses_latte_edit(self) -> bool:
+        return (self.is_price_short and bool(self.storyboard)
+                and "starbucks" in self.topic.casefold() and "latte" in self.topic.casefold()
+                and PRODUCT_PHOTO_STYLE in self.storyboard[0].illustration_prompt)
+
+    @property
+    def uses_comparison_edit(self) -> bool:
+        return (bool(self.storyboard) and self.scenes[0].visual_type == STORY_VISUAL
+                and PRODUCT_PHOTO_STYLE in self.storyboard[0].illustration_prompt
+                and bool(self.scenes[1].chart_data["callouts"]) and bool(self.scenes[2].chart_data["callouts"]))
 
     @property
     def storyboard_frames(self) -> list[int]:
@@ -195,7 +236,8 @@ class VideoScript:
     def from_dict(cls, raw: Any) -> "VideoScript":
         if not isinstance(raw, dict):
             raise ScriptValidationError("script root must be an object")
-        extra = set(raw) - {"topic", "hook", "scenes", "chapters", "sources", "storyboard"}
+        extra = set(raw) - {"topic", "hook", "scenes", "chapters", "sources", "storyboard",
+                            "recurring_character", "description", "hook_options", "title_drafts"}
         if extra:
             raise ScriptValidationError(f"unexpected root keys: {sorted(extra)}")
         topic, hook, scenes = raw.get("topic"), raw.get("hook"), raw.get("scenes")
@@ -231,14 +273,46 @@ class VideoScript:
         storyboard = raw.get("storyboard", [])
         if not isinstance(storyboard, list):
             raise ScriptValidationError("The storyboard must be an ordered list of shots")
-        shots = tuple(IllustrationShot.from_dict(shot, index) for index, shot in enumerate(storyboard))
-        script = cls(topic.strip(), hook.strip(), parsed, chapters=tuple(markers), sources=tuple(sources), storyboard=shots)
+        micro = parsed[0].visual_type == MICRO_STORY
+        shots = tuple(IllustrationShot.from_dict(shot, index, micro=micro) for index, shot in enumerate(storyboard))
+        character = raw.get("recurring_character", "")
+        description = raw.get("description", "")
+        if not isinstance(character, str) or not isinstance(description, str):
+            raise ScriptValidationError("The recurring character and description must be text")
+        character, description = character.strip(), description.strip()
+        options = _read_hook_options(raw.get("hook_options", []), hook.strip(), parsed[0].narration)
+        titles = raw.get("title_drafts", [])
+        if micro and (not isinstance(titles, list) or len(titles) != 3
+                      or any(not isinstance(title, str) or not 1 <= len(title.strip()) < 55
+                             or len(title.splitlines()) != 1 for title in titles)
+                      or len({title.strip().casefold() for title in titles}) != 3):
+            raise ScriptValidationError("Micro-stories require three distinct titles under 55 characters")
+        if not micro and titles:
+            raise ScriptValidationError("Title drafts belong to micro-stories")
+        script = cls(topic.strip(), hook.strip(), parsed, chapters=tuple(markers), sources=tuple(sources),
+                     storyboard=shots, recurring_character=character, description=description, hook_options=options,
+                     title_drafts=tuple(title.strip() for title in titles))
+        if micro:
+            _validate_micro_story(script)
+            if not options:
+                raise ScriptValidationError("Micro-stories require three scored hooks")
+            return script
+        if any(scene.visual_type == MICRO_STORY for scene in parsed):
+            raise ScriptValidationError("Micro-story beats cannot be mixed with other visual types")
         if shots and (not script.is_retention_short or len(shots) != 8 or any(not scene.illustration_prompt for scene in parsed)
                       or sum(scene_frames(shot.duration_seconds) for shot in shots) != scene_frames(sum(SHORT_BEAT_SECONDS))
                       or len({shot.illustration_prompt.casefold() for shot in shots}) != len(shots)):
             raise ScriptValidationError("The Short storyboard needs eight distinct shots totaling exactly 22 seconds")
         if any(scene.visual_type in {SHORT_VISUAL, STORY_VISUAL} for scene in parsed):
             _validate_price_short(script)
+        if character or description:
+            if (not shots or not 15 <= len(character) <= 220
+                    or any(character not in shot.illustration_prompt for shot in shots)):
+                raise ScriptValidationError("Repeat the same recurring character description in all eight prompts")
+            sentences = re.split(r"(?<=[.!?])\s+", description)
+            if (len(sentences) != 2 or any(not sentence or sentence[-1] not in ".!?" for sentence in sentences)
+                    or "\n" in description or DUPLICATE_DOLLARS.search(description)):
+                raise ScriptValidationError("Write a two-sentence YouTube description with clean dollar amounts")
         return script
 
     def to_dict(self) -> dict[str, Any]:
@@ -248,12 +322,69 @@ class VideoScript:
         if self.sources:
             data["sources"] = list(self.sources)
         if self.storyboard:
-            data["storyboard"] = [asdict(shot) for shot in self.storyboard]
+            data["storyboard"] = [{key: value for key, value in asdict(shot).items()
+                                   if key != "video_query" or value} for shot in self.storyboard]
+        if self.recurring_character or self.description:
+            data.update(recurring_character=self.recurring_character, description=self.description)
+        if self.hook_options:
+            data["hook_options"] = [asdict(option) for option in self.hook_options]
+        if self.title_drafts:
+            data["title_drafts"] = list(self.title_drafts)
         return data
 
 
+def _read_hook_options(raw: Any, selected: str, opening: str) -> tuple[HookOption, ...]:
+    if raw == []:
+        return ()
+    try:
+        if not isinstance(raw, list) or len(raw) != 3:
+            raise ValueError
+        options = tuple(HookOption(**option) for option in raw)
+        if ({option.formula for option in options} != set(FORMULAS)
+                or len({option.lead.casefold() for option in options}) != 3
+                or any(not 1 <= len(option.lead) <= 90
+                       or not option.narration.startswith(option.lead + " ")
+                       or option.seconds != estimate_hook_seconds(option.lead)
+                       or type(option.score) is not int for option in options)
+                or not any(option.lead == selected and option.narration == opening
+                           and 0 < option.seconds <= HOOK_LIMIT for option in options)):
+            raise ValueError
+        return options
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ScriptValidationError("Expected three distinct scored hooks and a selected lead within 1.8s") from exc
+
+
+def _lock_hook(script: VideoScript, drafts: tuple[tuple[str, str], ...]) -> VideoScript:
+    if any(not isinstance(lead, str) or not isinstance(line, str) or not 1 <= len(lead) <= 90
+           or len(SHORT_WORD.findall(lead)) > 10 or not line.startswith(lead + " ")
+           for lead, line in drafts) or len({lead.casefold() for lead, _ in drafts}) != 3:
+        raise ScriptValidationError("Write three distinct short leads at the start of their opening narration")
+    headline = script.scenes[0].chart_data.get("title", "")
+    options = rank_hooks(drafts, script.topic, headline)
+    for option in options:
+        if option.seconds > HOOK_LIMIT or repeats_title(option.lead, script.topic) or repeats_title(option.lead, headline):
+            continue
+        first = script.scenes[0]
+        if any(callout.get("cue") and callout["cue"].casefold() not in option.narration.casefold()
+               for callout in first.chart_data.get("callouts", [])):
+            continue
+        candidate = replace(script, hook=option.lead,
+                            scenes=[replace(first, narration=option.narration), *script.scenes[1:]],
+                            hook_options=options)
+        if candidate.is_retention_short:
+            try:
+                if candidate.is_micro_story:
+                    _validate_micro_story(candidate)
+                else:
+                    _validate_price_short(candidate)
+            except ScriptValidationError:
+                continue
+        return candidate
+    raise ScriptValidationError("No hook fits the 1.8s budget and opening scene requirements")
+
+
 def _validate_chart(kind: str, data: dict[str, Any], index: int) -> None:
-    if kind in {SHORT_VISUAL, STORY_VISUAL}:
+    if kind in {SHORT_VISUAL, STORY_VISUAL, MICRO_STORY}:
         if (data.keys() != {"title", "source_note", "callouts"}
                 or not isinstance(data["title"], str) or not 1 <= len(data["title"].strip()) <= 44
                 or not isinstance(data["source_note"], str) or not 1 <= len(data["source_note"].strip()) <= 64
@@ -403,17 +534,25 @@ def cloudflare_free_plan_confirmed() -> bool:
     return os.getenv("CF_WORKERS_FREE_PLAN", "").strip().lower() == "true"
 
 
+def cloudflare_credentials() -> tuple[str, str]:
+    return os.getenv("CF_ACCOUNT_ID", "").strip(), os.getenv("CF_API_TOKEN", "").strip()
+
+
 def _validate_price_short(script: VideoScript) -> None:
     durations = tuple(scene.duration_seconds for scene in script.scenes)
     legacy = durations == LEGACY_SHORT_BEAT_SECONDS
-    if (script.chapters or durations not in (SHORT_BEAT_SECONDS, LEGACY_SHORT_BEAT_SECONDS)
+    audio_timed = (script.storyboard and len(durations) == len(SHORT_BEAT_SECONDS)
+                   and sum(map(scene_frames, durations)) == script.storyboard_frames[-1])
+    if (script.chapters or not (audio_timed or durations in (SHORT_BEAT_SECONDS, LEGACY_SHORT_BEAT_SECONDS))
             or any(scene.visual_type != script.scenes[0].visual_type for scene in script.scenes)):
-        raise ScriptValidationError("Shorts require five matching beats with a 1.8-second opener")
-    if script.storyboard and script.storyboard_frames[1] != scene_frames(durations[0]):
-        raise ScriptValidationError("The opening shot must cut at the end of beat one")
+        raise ScriptValidationError("Shorts require five matching beats")
+    if script.storyboard and script.storyboard_frames[1] not in (
+            scene_frames(SHORT_HOOK_SECONDS), scene_frames(LEGACY_SHORT_BEAT_SECONDS[0])):
+        raise ScriptValidationError("The first storyboard shot must use the opening cut")
     lines = [scene.narration for scene in script.scenes]
     counts = [len(SHORT_WORD.findall(line)) for line in lines]
-    hook_budget = (5, 9) if legacy else (8, 10)
+    costco = script.topic.casefold() == COSTCO_TOPIC.casefold()
+    hook_budget = (7, 17) if script.hook_options else (5, 9) if legacy else (8, 11 if costco else 10)
     if not 52 <= sum(counts) <= 62 or any(not low <= count <= high for count, (low, high) in zip(
             counts, (hook_budget, (8, 13), (10, 18), (9, 16), (10, 16)), strict=True)):
         raise ScriptValidationError("Shorts need 52–62 narration words and an 8–10-word opening hook")
@@ -424,10 +563,17 @@ def _validate_price_short(script: VideoScript) -> None:
             if any(hook_tokens[i:i + len(title_tokens)] == title_tokens
                    for i in range(len(hook_tokens) - len(title_tokens) + 1)):
                 raise ScriptValidationError("The hook must open mid-conflict without repeating the title")
-    if (script.hook != lines[0] or script.is_price_short and not SHORT_DOLLARS.search(" ".join(lines[0].split()[:4]))
-            or "?" in lines[0] or re.match(
+    if ((not script.hook_options and (
+            script.hook != lines[0] or "?" in lines[0]
+            or script.is_price_short and not SHORT_DOLLARS.search(" ".join(lines[0].split()[:4])))
+            ) or re.match(
             r"(welcome|hey|hi|imagine|did you know|have you ever wondered|today|let's)\b", lines[0], re.I)):
         raise ScriptValidationError("The hook must match beat one and open directly on the price contradiction")
+    has_dollar_hook = STORY_DOLLARS.search(lines[0]) or costco and "a buck fifty" in lines[0].casefold()
+    if script.recurring_character and (
+            (not has_dollar_hook and script.topic.casefold() not in REVIEWED_SHORTS)
+            or DUPLICATE_DOLLARS.search(lines[0])):
+        raise ScriptValidationError("Open on the contradiction using a clean US-dollar amount")
     if script.is_price_short:
         for scene, count in zip(script.scenes, (1, 0, 2, 1, 1), strict=True):
             amounts = [callout["amount"] for callout in scene.chart_data["callouts"]]
@@ -443,7 +589,10 @@ def _validate_price_short(script: VideoScript) -> None:
     elif not script.storyboard:
         raise ScriptValidationError("Illustrated stories require a storyboard")
     ending = lines[-1].casefold().replace("\u2019", "'")
-    if not any(re.search(rf"[.!?] {re.escape(connector)}$", ending) for connector in (*SHORT_CONNECTORS, "that's how")):
+    connectors = ((STORY_LOOP.casefold(),) if script.recurring_character
+                  else (*SHORT_CONNECTORS, "that's how", STORY_LOOP.casefold()))
+    has_loop = any(re.search(rf"[.!?] {re.escape(connector)}$", ending) for connector in connectors)
+    if not has_loop and not ((script.uses_latte_edit or script.uses_comparison_edit) and ending.endswith(".")):
         raise ScriptValidationError("The last sentence must stop on an unfinished connector with no trailing punctuation")
     if any("..." in line or "\u2026" in line for line in lines):
         raise ScriptValidationError("Avoid ellipses and authored pauses in Shorts")
@@ -459,63 +608,74 @@ def _price_short(topic: str, beats: list, note: str, sources=()) -> VideoScript:
     return VideoScript.from_dict(VideoScript(topic, scenes[0].narration, scenes, sources=tuple(sources)).to_dict())
 
 
-def _with_storyboard(script: VideoScript, prompts: tuple[str, ...]) -> VideoScript:
+def _with_storyboard(script: VideoScript, character: str, actions: tuple[str, ...], description: str,
+                     *, shot_seconds=(SHORT_HOOK_SECONDS, 2.90, 2.85, 2.85, 2.90, 2.85, 2.85, 3.0)) -> VideoScript:
+    prompts = tuple(f"{action} Any visible hands belong to {character}."
+                    if PRODUCT_PHOTO_STYLE in action else f"Recurring character: {character}. {action}"
+                    for action in actions)
     shots = tuple(IllustrationShot(prompt, seconds) for prompt, seconds in zip(
-        prompts, (SHORT_HOOK_SECONDS, 3.45, 2.75, 2.75, 2.75, 2.75, 2.75, 3.0), strict=True))
+        prompts, shot_seconds, strict=True))
     scenes = [replace(scene, illustration_prompt=prompts[index])
               for scene, index in zip(script.scenes, (0, 1, 2, 4, 6), strict=True)]
-    return VideoScript.from_dict(replace(script, scenes=scenes, storyboard=shots).to_dict())
+    return VideoScript.from_dict(replace(script, scenes=scenes, storyboard=shots,
+                                         recurring_character=character, description=description).to_dict())
 
 
 def _sample_storyboard(script: VideoScript) -> VideoScript:
     subject = script.topic[:110]
     character = "A dark-haired shopkeeper in a teal work jacket with an amber cuff"
     actions = (
-        f"{character} lifts the featured product onto a bright counter, framed by tall dark shelves",
-        f"{character} leans forward to inspect a small pile of coins in an open till",
-        "A worker in a rolled-sleeve teal jacket turns a brass gear at a production bench",
-        "A courier in a teal cap carries a stack of sealed parcels in a loading bay",
-        f"{character} weighs several small brass weights on a counter scale",
-        f"{character} counts the remaining coins beside dark stockroom crates",
-        f"{character} tilts an open palm holding a single gold coin into a spotlight",
-        f"{character} reaches back toward the featured product on the bright shop counter",
+        "The shopkeeper lifts the featured product into a bright spotlight above the counter",
+        "The shopkeeper leans forward to inspect a small pile of coins in an open till",
+        "The shopkeeper turns a brass gear at a production bench",
+        "The shopkeeper carries sealed parcels through the loading bay",
+        "The shopkeeper weighs several small brass weights on a counter scale",
+        "The shopkeeper counts the remaining coins beside dark stockroom crates",
+        "The shopkeeper tilts an open palm holding a single gold coin into a spotlight",
+        "The shopkeeper reaches back toward the featured product on the bright counter",
     )
-    return _with_storyboard(script, tuple(f"Context: {subject}. {action}." for action in actions))
+    return _with_storyboard(script, character, tuple(f"Context: {subject}. {action}." for action in actions),
+                            "A $7 sale can leave just 55 cents in operating income. "
+                            "This illustrative breakdown shows where the rest goes.")
 
 
 def _rolex_short(topic: str) -> VideoScript:
     note = "2025 estimates · Morgan Stanley / LuxeConsult"
     data = (
-        ("Rolex cut output and topped eleven billion francs.", "Fewer watches. Higher sales.",
-         [("CHF 11B+", "Estimated sales", "eleven billion")]),
-        ("Analysts estimate the watchmaker sold fewer pieces while its revenue climbed again.", "Fewer pieces", []),
-        ("Morgan Stanley and LuxeConsult put Rolex at roughly one point one five million watches.",
-         "How many watches?", [("1.15M", "Estimated watches", "one point one five")]),
-        ("That's about two percent fewer watches. Yet estimated revenue climbed roughly four percent.",
-         "Sales went the other way", [("−2%", "Estimated output", "two percent"),
-                                       ("+4%", "Estimated sales growth", "four percent")]),
-        ("The payoff was over eleven billion Swiss francs in estimated sales. That's how",
-         "The Rolex payoff", [("CHF 11B+", "Estimated annual sales", "eleven billion")]),
+        ("Rolex sold fewer watches and made $13 billion.", "Fewer watches. Higher sales.",
+         [("$13B", "Estimated sales", "$13")]),
+        ("Analysts estimate Rolex sold about two percent fewer watches that year.", "Fewer watches",
+         [("−2%", "Watches", "two percent")]),
+        ("Yet estimated sales rose roughly four percent, reaching thirteen billion dollars in twenty twenty-five.",
+         "Higher sales", [("+4%", "Sales", "four percent")]),
+        ("Divide sales by the number of watches sold and compare the two years.", "Sales per watch", []),
+        ("That works out to roughly six percent more sales per watch.", "The Rolex payoff",
+         [("~6%", "More sales per watch", "six percent")]),
     )
     scenes = [Scene(line, STORY_VISUAL, {"title": title, "source_note": note,
                                         "callouts": [{"amount": amount, "label": label, "cue": cue}
                                                      for amount, label, cue in values]},
                     "whoosh", length)
               for (line, title, values), length in zip(data, SHORT_BEAT_SECONDS, strict=True)]
-    watchmaker = "The recurring Swiss watchmaker, swept-back dark hair, teal tailoring, rust-red cuff"
+    watchmaker = "the same watch technician wearing white cotton gloves and a dark teal cuff"
+    watch = "a yellow-gold Rolex-style wristwatch with a fluted bezel, champagne dial and gold bracelet"
     prompts = (
-        f"{watchmaker}, holds a gleaming gold wristwatch under a circular beam over a near-black boutique counter",
-        f"{watchmaker}, raises a wrist to study a gold watch, with a mostly empty glass display case behind him",
-        f"{watchmaker}, guides watch cases along a diagonal assembly rail in a shadowy Swiss workshop",
-        "Macro view of brass and dark steel cogs turning inside a gold wristwatch, with a teal-lit gloved hand",
-        f"{watchmaker}, lifts an almost empty velvet watch tray from his workbench, seen in profile",
-        "A boutique customer in a rust coat reaches for a single gold watch while thin piles of gold coins rise behind the counter",
-        f"{watchmaker}, looks toward tall stacks of gold coins beside a lone gold watch on blue velvet",
-        f"{watchmaker}, turns a gold watch back toward the original circular spotlight above the boutique counter",
+        f"Hero macro of {watch}, face and bracelet lit by a bright spotlight against navy velvet",
+        f"Close shot of {watch} in a boutique display with several empty neighboring watch stands",
+        f"Overhead inventory shot of {watch} and two matching watches in a mostly empty dispatch tray",
+        f"Macro down a diagonal row of assembled watches, with {watch} and its dial large in the foreground",
+        f"Overhead comparison of a fuller watch tray and a less full tray, with {watch} prominent on the right",
+        f"Close overhead shot of {watch} next to empty slots as gloved fingertips pull the sparse tray forward",
+        f"Retail counter close-up with {watch} prominently in focus next to a card terminal",
+        f"Hero macro of {watch}, with an understated blank price tag beside the bracelet on dark blue velvet",
     )
     return _with_storyboard(VideoScript(topic, scenes[0].narration, scenes, sources=(
         "https://www.hodinkee.com/articles/with-rolex-and-cartier-in-another-league-a-deep-dive-on-whos-making-gains-and-whos-feeling-pain-in-t",
-    )), prompts)
+        "https://fred.stlouisfed.org/series/AEXSZUS",
+    )), watchmaker, tuple(f"{prompt}. {PRODUCT_PHOTO_STYLE}." for prompt in prompts),
+        "Analysts estimate Rolex brought in about $13 billion in 2025 sales at the year's average exchange rate. "
+        "Sales rose about 4% while volumes fell about 2%, implying roughly 6% more sales per watch.",
+        shot_seconds=(SHORT_HOOK_SECONDS, 3.25, 3.50, 2.55, 2.55, 2.55, 2.90, 2.90))
 
 
 def mock_script(topic: str) -> VideoScript:
@@ -527,153 +687,341 @@ def mock_script(topic: str) -> VideoScript:
          "Where the money goes", [("$3.20", "Shop operations"), ("$2.15", "Stock and delivery")]),
         ("Then overhead takes $1.10 out of whatever is still on the table.",
          "The next expense", [("$1.10", "Other overhead")]),
-        ("That leaves only $0.55 in operating income on the whole sale. That's why",
+        ("That leaves only $0.55 in operating income on the whole sale. It explains why",
          "The amount left", [("$0.55", "Operating income")]),
     ], "Illustrative price breakdown")
 
 
 def _latte_short(topic: str) -> VideoScript:
-    script = _price_short(topic, [
-        ("A $7 latte can leave just pocket change.", "The $7 Starbucks latte", [("$7", "Illustrative selling price")]),
-        ("Scale Starbucks' fiscal twenty twenty-five results to one cup. Watch what survives.",
-         "What does Starbucks keep?", []),
-        ("Store operations take $3.21 off the top. Product and distribution take another $2.19.",
-         "The biggest costs", [("$3.21", "Store operations"), ("$2.19", "Product and distribution")]),
-        ("Other operating costs net to $1.04. Now look at what Starbucks would keep.",
-         "The remaining costs", [("$1.04", "Other costs, net")]),
-        ("That's just $0.55 in operating income, under eight percent of the sale. That's why",
-         "The operating margin", [("$0.55", "7.9% operating margin")]),
-    ], "FY2025 company-wide figures scaled to $7", (
+    beats = (
+        ("A $7 latte leaves less than a dollar.", "The $7 Starbucks latte", [("$7", "Illustrative price")]),
+        ("We scaled Starbucks' yearly numbers to the price of one cup.", "One illustrative cup", []),
+        ("Staff and store operations take $3.21. Products and distribution take another $2.19.",
+         "The biggest costs", [("$3.21", "Store operations"), ("$2.19", "Products and delivery")]),
+        ("Other operating costs take another $1.04, leaving a thin slice of the sale.",
+         "The remaining costs", [("$1.04", "Other operating costs")]),
+        ("That leaves $0.55 in operating income. About eight cents out of every dollar.",
+         "The amount left", [("$0.55", "Operating income")]),
+    )
+    note = "FY2025 company-wide figures scaled to $7"
+    scenes = [Scene(line, SHORT_VISUAL, {"title": title, "source_note": note,
+                                        "callouts": [{"amount": amount, "label": label} for amount, label in values]},
+                    "whoosh", seconds)
+              for (line, title, values), seconds in zip(beats, SHORT_BEAT_SECONDS, strict=True)]
+    barista = "a cafe worker in a cream shirt with a forest-green apron"
+    drink = "a clear takeaway cup of marbled iced latte with a plain forest-green sleeve"
+    actions = (
+        f"Hero shot of {drink}, crisp ice and condensation against a sunny cafe window",
+        f"Overhead photo of {drink} beside a blank receipt on a light walnut cafe counter",
+        f"Wide cafe-counter photo of {drink} beside a stainless espresso machine and clean service tools",
+        f"Macro of milk pouring into {drink}, with coffee beans and a stainless pitcher in the background",
+        f"Product still of {drink} by a carton of milk and a stack of takeaway cup lids",
+        f"Overhead photo of {drink} next to a plain calculator and a few coins on walnut",
+        f"Close-up of {drink} with a small pile of US coins in sharp focus beside it",
+        f"Hero close-up of {drink} catching window light, matching the sunny opening composition",
+    )
+    return _with_storyboard(VideoScript(topic, scenes[0].narration, scenes, sources=(
         "https://www.sec.gov/Archives/edgar/data/829224/000082922425000114/sbux-20250928.htm",
-    ))
-    barista = "The recurring barista in a cream shirt and forest-green apron"
-    return _with_storyboard(script, (
-        f"{barista} lifts a chilled glass of marbled iced latte into a shaft of warm light",
-        f"{barista} stands alone beside an espresso machine and register before the coffee shop opens",
-        f"{barista} cleans the steam wand at the busy counter between orders, shown in profile",
-        "An overhead close-up of coffee beans, a portafilter and a milk jug on a dark worktop",
-        f"{barista} studies an unmarked ledger under a lamp with shop equipment in the background",
-        "A hand sets a few copper coins on a walnut coffee counter beside an iced latte",
-        "A single iced latte and a small pile of copper coins catch the light on a dark walnut counter",
-        f"{barista} raises the finished iced latte toward the window, echoing the opening shot",
-    ))
+    )), barista, tuple(f"{action}. {PRODUCT_PHOTO_STYLE}." for action in actions),
+        "Scaling Starbucks' fiscal 2025 company-wide results to a $7 iced latte leaves about $0.55 "
+        "in operating income. Store operations take the biggest share of this illustrative breakdown.")
 
 
 def _ferrari_short(topic: str) -> VideoScript:
     data = (
-        ("Even millions couldn't get you this new Ferrari.", "Already sold out", []),
-        ("The F eighty launched at three point six million euros.", "The F80 launch",
-         [("€3.6M", "Base price at launch", "three point six million")]),
-        ("Ferrari announced just seven hundred ninety nine cars, each already assigned to a specific customer.",
+        ("Even $3.9 million couldn't buy you this new Ferrari.", "Already sold out",
+         [("$3.9M", "Launch price", "$3.9")]),
+        ("All seven hundred ninety nine F eighties had buyers before the reveal.",
          "Every car was spoken for", [("799", "Cars allocated", "seven hundred ninety nine")]),
-        ("Demand ran about three times supply. Ferrari denied a blanket ban on celebrity buyers.",
-         "Demand exceeded supply", [("3×", "Requests vs. cars", "three times")]),
-        ("For this limited edition, an allocation beat a bank balance. That's why",
+        ("Ferrari said there were about three requests for every car it planned to build.",
+         "Demand exceeded supply", [("3×", "Requests vs. cars", "three requests")]),
+        ("Ferrari denied a blanket celebrity ban. The issue was getting an allocation.",
+         "Ferrari's allocation list", []),
+        ("By the time the public saw the F eighty, every car already had a buyer.",
          "Allocation decided it", []),
     )
     scenes = [Scene(line, STORY_VISUAL, {"title": title, "source_note": "F80 launch · Ferrari / Reuters, October 2024",
                                         "callouts": [{"amount": amount, "label": label, "cue": cue}
                                                      for amount, label, cue in callouts]}, "whoosh", duration)
               for (line, title, callouts), duration in zip(data, SHORT_BEAT_SECONDS, strict=True)]
+    collector = "the same showroom attendant wearing a charcoal cuff and white cotton gloves"
+    car = "a bright red Ferrari F80 with its black nose panel and low angular body"
+    shots = (
+        f"Full front three-quarter view of {car} under a bright neutral showroom spotlight",
+        f"Wide product reveal of {car} behind a velvet showroom rope",
+        f"Low-angle detail of {car} and the sharp front splitter under exhibition lights",
+        f"Side profile of {car} on a display platform behind a glass showroom wall",
+        f"A tight camera angle on the side air intake and door of {car}",
+        f"Close-up of a key fob on a black desk with {car} in the background",
+        f"Rear three-quarter view of {car} at the edge of a glass delivery bay",
+        f"Bright three-quarter hero view of {car} mirroring the opening light and framing",
+    )
     return _with_storyboard(VideoScript(topic, scenes[0].narration, scenes, sources=(
         "https://cdn.ferrari.com/cms/network/media/pdf/CS_F80_gbr_v2.pdf",
-        "https://www.latribune.fr/depeches/reuters/KBN3BN112/ferrari-devoile-sa-supercar-f80-a-3-6-millions-d-euros.html",
+        "https://www.gmanetwork.com/news/money/motoring/924051/ferrari-unveils-new-3-9-million-f80-supercar/story/",
         "https://www.thedrive.com/news/ferrari-reveals-the-truth-about-rumored-kardashian-bieber-ban",
-    )), (
-        "Bright front three-quarter view of a red Italian hypercar under strong white showroom skylights",
-        "A collector pauses at a showroom rope facing a red hypercar displayed behind the barrier",
-        "Photographers' flashbulbs reflect across the red hood of a hypercar at its unveiling",
-        "Three red hypercars line up under the bright roof of an Italian assembly bay",
-        "A low view past the noses of several red hypercars parked in a spotless showroom",
-        "An associate slides an envelope and a single key fob across a glass desk toward a collector",
-        "Two visitors study a red hypercar through showroom glass while a host stands beyond",
-        "A red hypercar rolls out from a glass delivery bay into bright golden daylight",
-    ))
+    )), collector, tuple(f"{shot}. {PRODUCT_PHOTO_STYLE}." for shot in shots),
+       "Ferrari assigned all 799 F80s before the $3.9 million supercar was unveiled. "
+       "Demand was roughly three times supply, and Ferrari denied a blanket celebrity ban.")
+
+
+def _costco_short(topic: str) -> VideoScript:
+    beats = (
+        ("Costco changed its hot dog combo. It's still a buck fifty.", "Same price, new drink",
+         [("$1.50", "Combo price", "buck fifty")]),
+        ("For decades, the usual deal paired a hot dog with fountain soda.", "The original combo",
+         [("SODA", "Original drink", "fountain soda")]),
+        ("Now some American food courts offer bottled water instead, for the same price.", "The new choice",
+         [("WATER", "New option", "bottled water")]),
+        ("You can still get the fountain drink if that's what you want.", "Both drinks are options", []),
+        ("Same hot dog, same price, one more choice at the counter.", "What changed", []),
+    )
+    note = "U.S. food court options reported by Axios, May 2026"
+    scenes = [Scene(line, STORY_VISUAL, {"title": title, "source_note": note,
+                                        "callouts": [{"amount": amount, "label": label, "cue": cue}
+                                                     for amount, label, cue in callouts]},
+                    "whoosh", seconds)
+              for (line, title, callouts), seconds in zip(beats, SHORT_BEAT_SECONDS, strict=True)]
+    vendor = "the same food court worker wearing a red apron and clean clear gloves"
+    food = "a plain extra-long beef hot dog in a soft bun on white deli paper"
+    actions = (
+        f"Hero food photograph of {food} beside a red fountain cup on a bright white counter",
+        f"Three-quarter close-up of {food} on a stainless food court counter with a red cup behind it",
+        f"Overhead still life of {food} with a large red fountain soda cup on a white tray",
+        f"Close food photograph of {food} beside a fountain cup with ice on a neutral counter",
+        f"A clear single-serve water bottle with a blue cap beside {food}, bottle and food both in sharp focus",
+        f"Overhead food court tray holding {food} and one sealed clear water bottle, on a neutral table",
+        f"Side-by-side still life of a red soda cup and a clear water bottle beside {food}",
+        f"Closing three-quarter plate of {food}, with a red soda cup and a clear bottle set behind it",
+    )
+    return _with_storyboard(VideoScript(topic, scenes[0].narration, scenes, sources=(
+        "https://www.axios.com/2026/05/02/costco-hot-dog-combo-options-water",
+        "https://www.sec.gov/Archives/edgar/data/909832/000090983226000178/costannualreport2026flat.pdf#page=1",
+    )), vendor, tuple(f"{action}. {PRODUCT_PHOTO_STYLE}." for action in actions),
+        "Some American Costco food courts now offer bottled water as an alternative to fountain soda with the $1.50 combo. "
+        "The hot dog and the price stay the same.")
+
+
+def _reviewed_short(topic: str, story: ReviewedShort) -> VideoScript:
+    scenes = []
+    for index, ((line, title), duration) in enumerate(zip(story.beats, SHORT_BEAT_SECONDS, strict=True)):
+        callouts = []
+        if index in (1, 2):
+            amount, label, cue = story.comparison[index - 1]
+            callouts.append({"amount": amount, "label": label, "cue": cue})
+        scenes.append(Scene(line, STORY_VISUAL, {"title": title, "source_note": story.note, "callouts": callouts},
+                            "whoosh", duration))
+    script = VideoScript(topic, scenes[0].narration, scenes, sources=story.sources)
+    return _with_storyboard(script, story.hands, tuple(f"{shot}. {PRODUCT_PHOTO_STYLE}." for shot in story.shots),
+                            story.description)
+
+
+def _legacy_short(topic: str) -> VideoScript:
+    if reviewed := REVIEWED_SHORTS.get(topic.casefold()):
+        return _reviewed_short(topic, reviewed)
+    if topic.casefold() == COSTCO_TOPIC.casefold():
+        return _costco_short(topic)
+    if "ferrari" in topic.casefold() and "celebrities" in topic.casefold():
+        return _ferrari_short(topic)
+    if "rolex" in topic.casefold() and "fewer watches" in topic.casefold():
+        return _rolex_short(topic)
+    if "starbucks" in topic.casefold() and re.search(r"\$7\b", topic) and "latte" in topic.casefold():
+        return _latte_short(topic)
+    return _sample_storyboard(mock_script(topic))
+
+
+def _validate_micro_story(script: VideoScript) -> None:
+    cuts = script.storyboard_frames
+    beat_cuts = list(accumulate(map(scene_frames, MICRO_BEATS), initial=0))
+    if (script.chapters or len(script.scenes) != len(MICRO_BEATS)
+            or any(scene.visual_type != MICRO_STORY for scene in script.scenes)
+            or tuple(scene.duration_seconds for scene in script.scenes) != MICRO_BEATS
+            or not 11 <= len(script.storyboard) <= 13 or cuts[-1] != beat_cuts[-1]
+            or any(cut not in cuts for cut in beat_cuts)
+            or any(not 90 <= b - a <= 120 for a, b in zip(cuts, cuts[1:]))
+            or len({shot.illustration_prompt.casefold() for shot in script.storyboard}) != len(script.storyboard)):
+        raise ScriptValidationError("Use four beats at 0, 2, 6 and 16s, with 11–13 distinct shots of 1.5–2s")
+    lines = [scene.narration for scene in script.scenes]
+    counts = [len(SHORT_WORD.findall(line)) for line in lines]
+    if (not 55 <= sum(counts) <= 65 or any(not low <= count <= high for count, (low, high)
+            in zip(counts, ((4, 8), (8, 14), (21, 32), (12, 20)), strict=True))):
+        raise ScriptValidationError("Use 55–65 words, distributed across the four beat budgets")
+    text = " ".join([*lines, *(option.narration for option in script.hook_options)])
+    if BANNED_NARRATION.search(text) or re.search(r"\.{3,}|…", text):
+        raise ScriptValidationError("Use conversational narration without corporate terms or authored pauses")
+    for scene in script.scenes:
+        spoken = " ".join(SHORT_WORD.findall(scene.narration.casefold())).rstrip(".,")
+        for callout in scene.chart_data["callouts"]:
+            cue = " ".join(SHORT_WORD.findall(callout.get("cue", "").casefold())).rstrip(".,")
+            if not cue or f" {cue} " not in f" {spoken} ":
+                raise ScriptValidationError("Each callout needs a cue spoken in its own beat")
+
+
+def _micro_story(topic: str, openings: list, beats: list, shots: list, titles: list,
+                 description: str, sources: tuple[str, ...], source: str) -> VideoScript:
+    if (not isinstance(openings, list) or len(openings) != 3
+            or any(not isinstance(item, list) or len(item) != 2 for item in openings)
+            or not isinstance(beats, list) or len(beats) != 4
+            or not isinstance(shots, list) or len(shots) != len(MICRO_SHOTS)
+            or not isinstance(titles, list)
+            or not isinstance(description, str) or not description.strip()):
+        raise ScriptValidationError("Supply three openings, four beats, twelve pictures, and a description")
+    note = "See linked sources" if sources else "Illustrative story"
+    scenes = [Scene.from_dict({"narration": beat["narration"], "visual_type": MICRO_STORY,
+                              "chart_data": {"title": beat["title"], "source_note": note,
+                                             "callouts": beat.get("callouts", [])},
+                              "duration_seconds": duration}, index)
+              for index, (beat, duration) in enumerate(zip(beats, MICRO_BEATS, strict=True))]
+    board = tuple(IllustrationShot.from_dict({**shot, "duration_seconds": frames / FPS}, index, micro=True)
+                  for index, (shot, frames) in enumerate(zip(shots, MICRO_SHOTS, strict=True)))
+    script = _lock_hook(VideoScript(topic, scenes[0].narration, scenes, sources=sources, storyboard=board,
+                                   description=description.strip(), title_drafts=tuple(titles)),
+                        tuple(map(tuple, openings)))
+    return replace(VideoScript.from_dict(script.to_dict()), source=source)
+
+
+RED_BULL_STORY = "How a Broke Toothpaste Salesman Built Red Bull Without a Factory"
+
+
+def _red_bull_story(topic: str, mock: bool) -> VideoScript:
+    openings = [
+        ["Jet lag, gone?", "Jet lag, gone? One Thai tonic."],
+        ["Germany said no.", "Germany said no. One Thai tonic started it."],
+        ["A $1 million bet?", "A $1 million bet? One sip did it."],
+    ]
+    beats = [
+        {"narration": openings[0][1], "title": "One sip"},
+        {"narration": "A toothpaste salesman saw a hit. Germany wouldn't let him sell it.",
+         "title": "Germany says no", "callouts": [{"amount": "BLOCKED", "label": "Germany", "cue": "Germany"}]},
+        {"narration": "He and the drink's Thai maker put up a million dollars. They added fizz. Other factories filled the cans. Austria got the first taste.",
+         "title": "From tonic to can", "callouts": [
+             {"amount": "$1M", "label": "Put up by the founders", "cue": "a million dollars"},
+             {"amount": "FIZZ", "label": "A new recipe", "cue": "added fizz"}]},
+        {"narration": "But before Red Bull took off, that little bottle was already waking up Thai workers.",
+         "title": "It started in Thailand"},
+    ]
+    hero = "A tired 1980s Austrian traveler with sandy hair, white shirt and loosened navy tie"
+    actions = [
+        (f"{hero} jolts awake as a tiny amber glass bottle touches his lips, sunlit Bangkok counter", ""),
+        (f"{hero} pushes a case of toothpaste tubes across a Bangkok shop counter", "toothpaste tube closeup"),
+        ("A gloved customs clerk pushes a tiny amber tonic bottle back across a slammed metal checkpoint window", ""),
+        ("An Austrian traveler and a Thai drink maker shake hands over a tiny amber bottle, warm Bangkok office", ""),
+        ("Two hands slide stacks of banknotes together next to a tiny amber drink bottle, overhead tabletop", "counting cash closeup"),
+        ("Explosive macro of soda bubbles racing up inside a glass of amber tonic", "carbonated drink bubbles"),
+        ("A silver steel filling nozzle lowers into a row of unmarked slender silver and blue cans", "beverage can factory"),
+        ("A conveyor whips rows of slender silver cans around a stainless steel turn, low tracking angle", "aluminum cans conveyor"),
+        ("A hand pulls open an unmarked slim blue and silver chilled can at a sunny Austrian cafe", "opening soda can"),
+        ("A tiny amber drink bottle stands beside a row of modern silver and blue cans, dramatic side light", ""),
+        ("A Thai delivery worker in a rolled-sleeve teal work shirt tips an amber glass bottle up during a street break", ""),
+        (f"{hero} raises the tiny amber bottle toward his lips again, the same sunlit Bangkok counter", ""),
+    ]
+    return _micro_story(topic, openings, beats,
+                        [{"illustration_prompt": action, "video_query": query} for action, query in actions],
+                        ["The Thai Tonic That Became Red Bull", "Germany Blocked Red Bull. Austria Got It.",
+                         "How One Sip Started Red Bull"],
+                        "A toothpaste salesman and a Thai drink maker turned a tonic into Red Bull. Germany initially blocked the drink, while Austria got the first launch.",
+                        ("https://www.formula1.com/en/latest/article/obituary-remembering-dietrich-mateschitz-red-bull-and-alphatauris-quiet.7CNRiGEhYVanRPbQAx79y",
+                         "https://www.uni-potsdam.de/fileadmin/projects/professional-services/downloads/skripte-ws/Wintersemester2018/MS270_Red_Bull_Business_Case_080415.pdf"),
+                        "mock" if mock else "story-reviewed")
+
+
+def _illustrative_story(topic: str) -> VideoScript:
+    openings = [
+        ["One coin left?", "One coin left? Picture this baker."],
+        ["Why bake one?", "Why bake one? Picture this baker."],
+        ["Just one dollar?", "Just one dollar? Picture this baker."],
+    ]
+    beats = [
+        {"narration": openings[0][1], "title": "One last coin"},
+        {"narration": "Her oven was cold, and she had flour for one loaf.",
+         "title": "One loaf left", "callouts": [{"amount": "1 LOAF", "label": "Flour left", "cue": "one loaf"}]},
+        {"narration": "She put that loaf in the window with a knife. One free bite brought in a neighbor. By noon, the whole street wanted a taste.",
+         "title": "The free bite"},
+        {"narration": "The loaf never sold. Each bite bought her an order for tomorrow, starting with one coin.",
+         "title": "The first order"},
+    ]
+    actions = ("holds one copper coin up to the camera", "stares into a dark oven",
+               "shakes the last flour onto a scale", "folds dough on a floury counter",
+               "slides a loaf onto a window ledge", "sets a bread knife next to the loaf",
+               "offers a bread sample through her window", "watches a customer bite a slice",
+               "leans out as customers line up on the street", "looks down at an empty bread board",
+               "accepts a coin from a customer", "lifts the same copper coin toward the camera")
+    shots = [{"illustration_prompt": f"A baker in a teal apron {action}, tiny sunlit bakery"}
+             for action in actions]
+    return _micro_story(topic, openings, beats, shots,
+                        ["The Baker With One Loaf Left", "How a Free Bite Won a Customer",
+                         "Why the Last Loaf Never Sold"],
+                        "An illustrative micro-story about a baker with one loaf left. She uses samples to take orders for tomorrow.",
+                        (), "mock")
 
 
 def _generate_short(topic: str, mock: bool, trailer: bool) -> VideoScript:
-    if "ferrari" in topic.casefold() and "celebrities" in topic.casefold():
-        return replace(_ferrari_short(topic), source="mock" if mock else "story-reviewed")
-    if "rolex" in topic.casefold() and "fewer watches" in topic.casefold():
-        return replace(_rolex_short(topic), source="mock" if mock else "story-reviewed")
-    if "starbucks" in topic.casefold() and re.search(r"\$7\b", topic) and "latte" in topic.casefold():
-        return replace(_latte_short(topic), source="mock" if mock else "price-reviewed")
-    fallback = _sample_storyboard(mock_script(topic))
+    key = topic.casefold()
+    if key == RED_BULL_STORY.casefold() or (consumer_topic(topic) or "").casefold().startswith("how red bull "):
+        return _red_bull_story(topic, mock)
+    fallback = _illustrative_story(topic)
     if mock:
         return fallback
     if not cloudflare_free_plan_confirmed():
         return replace(fallback, source="fallback", fallback_reason="Workers Free plan has not been confirmed")
-    account, token = (os.getenv(key, "").strip() for key in ("CF_ACCOUNT_ID", "CF_API_TOKEN"))
+    account, token = cloudflare_credentials()
     if not account or not token:
         return replace(fallback, source="fallback", fallback_reason="Cloudflare credentials missing")
+    legacy = _legacy_short(topic)
     story = CONSUMER_STORIES.get(consumer_topic(topic)) or get_story(topic) or get_week_two(topic)
-    battle = get_battle(topic)
-    summary = story.summary if story else ""
-    refs = list(story.sources) if story else list(battle.source_urls) if battle else []
-    template = fallback.to_dict()
-    prompt = f"""Write a consumer-price YouTube Short for {topic!r}.
-{"Tie the example to the documentary topic." if trailer else ""}
-The narration must have 52–62 words total. Count each written dollar token as one word.
-Beat budgets are 8–10, 8–13, 10–18, 9–16, and 10–16 words. Deliver exactly five beats:
-1. Open mid-conflict with a surprising price/margin contradiction in 1.8 seconds. Use short words
-   and avoid filler or repeating either the video title or the opening headline.
-2. Tease the surprising final leftover without saying its amount. State the basis for the example.
-3. Deliver two exact dollar costs with punchy rhythm.
-4. Deliver the third exact dollar cost and build anticipation for the amount left.
-5. Reveal the dollar margin and what it represents. End with a complete payoff sentence followed
-   by 'That's why', 'Which means', 'Because' or 'So', with no trailing punctuation. The connector
-   and the opening words must make one natural sentence across replay. No spoken call to action.
-Use exact dollar tokens in narration (e.g. '$3.21'), matched to the callouts in order.
-Every beat has a short, factual headline. The three costs plus the margin must equal the price
-within two cents. Use the supplied summary if it supports a breakdown. Otherwise use an explicitly
-illustrative scenario relevant to the topic or a dated published aggregate scaled to an example
-price; disclose the scope in narration and source_note. Never invent company or product economics.
-Keep dated sources as HTTPS URLs, or omit sources for a fully illustrative example.
-Reviewed topic context: {summary}
-Reviewed URLs: {json.dumps(refs)}
-Return strict JSON using this exact shape and timing. The example figures are placeholders:
-Write eight unique storyboard illustration_prompt values with specific characters, physical actions,
-lighting, camera composition and concrete props linked to that point in the story. Keep their durations
-as supplied. Use a consistent character design and palette across shots. Populate each beat's
-illustration_prompt with the matching scene action. Art direction: {ILLUSTRATION_STYLE}.
-{json.dumps(template, ensure_ascii=False)}"""
-    model = PRIMARY_MODEL
-    correction = ""
-    reason = "Cloudflare did not return a validated script"
+    sources = legacy.sources or (tuple(story.sources) if story else ())
+    context = " ".join(beat.narration for beat in legacy.scenes) if legacy.sources else story.summary if story else ""
+    prompt = f"""Write a 22-second dramatic micro-story about {topic!r}.
+{"Connect it to the documentary subject." if trailer else ""}
+Evidence: {context or "No verified premise. Use an explicitly labeled fictional example specific to the topic."}
+Keep the supplied evidence and its scope. Invent no dialogue, personal details, prices, events, or motives for real people.
+Use a human protagonist and four spoken beats, 55–65 words total: shock at 0–2s (4–8 words),
+trap at 2–6s (8–14), exact clever move at 6–16s (21–32), and a twist at 16–22s (12–20).
+Give the last beat a complete payoff that leads naturally back to the first action.
+Use concrete verbs and simple spoken words. Ban estimates, revenue, distribution, partners,
+company-wide, and margin. Skip ellipses and calls to action.
+Return JSON with openings, beats, shots, titles and description.
+openings: exactly three [lead, full opening beat] pairs, for a hidden contradiction, a secret rule,
+and a surprising dollar breakdown, in that order. Use an evidence-backed question when needed.
+Each lead must have punctuation and at most six short syllables. Follow it with a space and context.
+beats: four objects with narration and title. Optional callouts have amount, label and verbatim spoken cue.
+Keep any beat-one cue in all three openings. The selected opening will replace beats[0].narration.
+shots: exactly 12 objects with illustration_prompt and optional video_query (2–4 generic stock terms
+for objects or actions only, never for reenactments of a real person). The shot counts per beat are 1, 2, 6, 3.
+Use short, distinct close-up actions. Repeat recurring character details consistently. End on matching
+framing to the first shot. Give actionable stock queries on some middle shots for visual variety.
+Use bright vibrant lighting, cinematic action close-up, expressive character emotion, no text.
+titles: three distinct specific titles under 55 characters. description: two sentences.
+"""
+    model, correction = PRIMARY_MODEL, ""
+    reason = "Cloudflare did not return a validated micro-story"
     for _ in range(4):
         try:
             response = requests.post(
                 f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}",
                 headers={"Authorization": f"Bearer {token}"},
                 json={"messages": [{"role": "user", "content": prompt + correction}],
-                      "max_tokens": 1600, "temperature": .15},
+                      "max_tokens": 3000, "temperature": .25},
                 timeout=(10, 50),
             )
             if response.status_code in {404, 410} and model == PRIMARY_MODEL:
                 model = REPLACEMENT_MODEL
                 continue
             response.raise_for_status()
-            payload = response.json()
-            result = payload.get("result") or {}
-            if not payload.get("success"):
-                break
-            content = result.get("response")
-            if not content and result.get("choices"):
-                content = result["choices"][0].get("message", {}).get("content")
+            result = response.json()["result"]
+            content = result.get("response") or result["choices"][0]["message"]["content"]
             data = _parse_json(content) if isinstance(content, str) else content
-            script = VideoScript.from_dict(data)
-            if (not script.is_price_short or not script.storyboard
-                    or script.scenes[0].duration_seconds != SHORT_HOOK_SECONDS):
-                raise ScriptValidationError("Every scene must use price_short and include the illustrated storyboard")
-            return replace(script, topic=topic, source=result.get("model") or model)
+            script = _micro_story(topic, data["openings"], data["beats"], data["shots"], data["titles"],
+                                  data["description"], sources, result.get("model") or model)
+            return script
         except ScriptValidationError as exc:
             reason = f"Cloudflare script failed validation ({exc})"
-            correction = "\nCorrect this validation error in the next JSON: " + str(exc)
+            correction = "\nCorrect this validation error: " + str(exc)
         except requests.HTTPError as exc:
             reason = f"Cloudflare HTTP {exc.response.status_code}"
             if exc.response.status_code < 500:
                 break
-        except (requests.RequestException, ValueError, AttributeError, TypeError, KeyError) as exc:
+        except (requests.RequestException, ValueError, AttributeError, TypeError, KeyError, IndexError) as exc:
             reason = f"Cloudflare request or response failed ({type(exc).__name__})"
     return replace(fallback, source="fallback", fallback_reason=reason)
 
@@ -748,7 +1096,7 @@ def _normalize_documentary_chapters(raw: Any, subject: str) -> list[str]:
 
 
 def _live_documentary(topic: str) -> VideoScript:
-    account, token = (os.getenv(key, "").strip() for key in ("CF_ACCOUNT_ID", "CF_API_TOKEN"))
+    account, token = cloudflare_credentials()
     if not account or not token:
         raise ScriptValidationError("Live documentary generation requires Cloudflare credentials; use --mock for an offline draft")
     model = PRIMARY_MODEL
@@ -879,7 +1227,12 @@ def _live_documentary(topic: str) -> VideoScript:
 def generate_script(topic: str, mock: bool = False, *, mode: str = "shorts", trailer: bool = False) -> VideoScript:
     offline = mock_requested(mock)
     if mode == "long":
-        return _documentary_script(topic, offline)
+        script = _documentary_script(topic, offline)
+        first = script.scenes[0]
+        leads = [max(phrases, key=lambda lead: (score_hook(lead, topic) + 2 * sum(
+            word.casefold() in first.narration.casefold().split() for word in SHORT_WORD.findall(lead))))
+                 for phrases in FORMULAS.values()]
+        return _lock_hook(script, tuple((lead, f"{lead} {first.narration}") for lead in leads))
     return _generate_short(topic, offline, trailer)
 
 

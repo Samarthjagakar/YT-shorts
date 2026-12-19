@@ -17,7 +17,7 @@ For live narration and script generation, copy `.env.example` to `.env`, set `MO
 python main.py --batch 7 --topics-file topics_week1.txt
 ```
 
-Finished videos and their metadata go to `output/`. Use `--force` to rerender a verified topic or `--keep-intermediates` to retain clips and assembly inputs. The upload sheet is a local publishing draft.
+Finished videos and their metadata go to `output/` in one folder per topic, with room for both Shorts and long-form exports. Use `--force` to replace a verified render after its replacement passes verification. Mock runs reuse the topic's preview folder. Uploaded versions and in-progress uploads retain their original files. Use `--keep-intermediates` to retain clips and assembly inputs. The upload sheet is a local publishing draft.
 
 ## Daily YouTube drafts
 

@@ -5,6 +5,7 @@ import asyncio
 import io
 import json
 import math
+import os
 import re
 import subprocess
 import unicodedata
@@ -17,18 +18,18 @@ import numpy as np
 
 from .consumer_pack import MAX_SECONDS, MIN_SECONDS, TARGET_SECONDS
 from .runtime import FPS, ffmpeg_path, scene_frames
-from .scriptwriter import DOCUMENTARY_CUT, DOCUMENTARY_MIN_SECONDS, SHORT_CUTS, SHORT_HOOK_SECONDS, VideoScript
+from .scriptwriter import DOCUMENTARY_CUT, DOCUMENTARY_MIN_SECONDS, SHORT_CUTS, VideoScript
 
 VOICE = "en-US-ChristopherNeural"
 STORY_VOICE = "en-US-BrianMultilingualNeural"
-VOICES = (VOICE, STORY_VOICE, "en-US-GuyNeural", "en-US-AriaNeural")
+MICRO_VOICE = "en-US-AndrewNeural"
+VOICES = (VOICE, STORY_VOICE, MICRO_VOICE, "en-US-GuyNeural", "en-US-AriaNeural")
 NATURAL_RATE = "+0%"
 NATURAL_PITCH = "+0Hz"
 BREATH_SECONDS = .25
 SAMPLE_RATE = 48_000
 TICKS_PER_SECOND = 10_000_000
 SHORT_RATE = "+12%"
-STORY_PROSODY = (("+14%", "+8Hz"), ("+9%", "-4Hz"), ("+15%", "+4Hz"), ("+13%", "+6Hz"), ("+10%", "-5Hz"))
 SHORT_SILENCE_DB = -45
 _NUMBER_WORDS = frozenset(("zero one two three four five six seven eight nine ten eleven twelve thirteen "
     "fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety "
@@ -90,6 +91,7 @@ class Narration:
     words: list[WordTiming]
     scenes: list[SceneTiming]
     rate: str = NATURAL_RATE
+    beat_pitches: tuple[str, ...] = ()
 
     def fit_script(self, script: VideoScript) -> VideoScript:
         return replace(script, scenes=[replace(scene, duration_seconds=timing.frames / FPS)
@@ -249,18 +251,45 @@ def _live_narration(script: VideoScript, mp3_path: Path, voice: str) -> Narratio
     return Narration(voice, words, scene_timings, rate)
 
 
-def _short_prosody(script: VideoScript):
-    if not script.storyboard:
-        return ((SHORT_RATE, NATURAL_PITCH),) * len(script.scenes)
-    if script.scenes[0].duration_seconds == SHORT_HOOK_SECONDS:
-        return (("+25%", STORY_PROSODY[0][1]), *STORY_PROSODY[1:])
-    return STORY_PROSODY
+async def _short_recordings(script: VideoScript, voice: str, pitches: tuple[str, ...]):
+    return await asyncio.gather(*(synthesize_edge(scene.narration, voice, rate=SHORT_RATE, pitch=pitch)
+                                  for scene, pitch in zip(script.scenes, pitches, strict=True)))
 
 
-async def _short_recordings(script: VideoScript, voice: str):
-    prosody = _short_prosody(script)
-    return await asyncio.gather(*(synthesize_edge(scene.narration, voice, rate=rate, pitch=pitch)
-                                  for scene, (rate, pitch) in zip(script.scenes, prosody, strict=True)))
+def _kokoro_recordings(script: VideoScript, directory: Path):
+    from kokoro import KModel, KPipeline
+    from misaki.espeak import EspeakFallback
+    from spacy.util import is_package
+
+    if not is_package("en_core_web_sm"):
+        raise RuntimeError("Kokoro requires the locally installed English spaCy model")
+    # Misaki otherwise tries to fetch its neural pronunciation fallback on startup.
+    EspeakFallback(british=False)
+
+    model = KModel(repo_id="hexgrad/Kokoro-82M", config=str(directory / "config.json"),
+                   model=str(directory / "kokoro-v1_0.pth")).eval()
+    pipeline = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M", model=model, device="cpu")
+    voice = str(directory / "voices" / "am_michael.pt")
+    recordings = []
+    for scene in script.scenes:
+        boundaries, chunks = [], []
+        offset = 0.0
+        for part in pipeline(scene.narration, voice=voice, speed=1.12):
+            audio = part.audio.numpy()
+            for token in part.tokens or []:
+                if token.start_ts is not None and token.end_ts is not None:
+                    boundaries.append((token.text, round((offset + token.start_ts) * TICKS_PER_SECOND),
+                                       round((token.end_ts - token.start_ts) * TICKS_PER_SECOND)))
+            chunks.append(audio)
+            offset += len(audio) / 24_000
+        pcm = np.int16(np.clip(np.concatenate(chunks), -1, 1) * 32767)
+        wav = io.BytesIO()
+        with wave.open(wav, "wb") as output:
+            output.setparams((1, 2, 24_000, 0, "NONE", "not compressed"))
+            output.writeframes(pcm.tobytes())
+        _align_scenes([scene.narration], boundaries)
+        recordings.append((wav.getvalue(), boundaries))
+    return recordings
 
 
 def _decode_pcm(audio: bytes) -> np.ndarray:
@@ -326,7 +355,20 @@ def _encode_mp3(wav: Path, mp3: Path) -> None:
 
 
 def _live_short_narration(script: VideoScript, mp3_path: Path, voice: str) -> Narration:
-    recordings = asyncio.run(_short_recordings(script, voice))
+    pitches = tuple("+5Hz" if script.is_micro_story and ("?" in scene.narration or index == 3) else NATURAL_PITCH
+                    for index, scene in enumerate(script.scenes))
+    recordings = None
+    if script.is_micro_story and voice == MICRO_VOICE:
+        directory = Path(os.getenv("KOKORO_MODEL_DIR") or Path(__file__).resolve().parents[1] / "assets" / "kokoro")
+        if all((directory / file).is_file() for file in ("config.json", "kokoro-v1_0.pth", "voices/am_michael.pt")):
+            try:
+                recordings = _kokoro_recordings(script, directory)
+                voice = "Kokoro-82M/am_michael"
+                pitches = ()
+            except (ImportError, OSError, RuntimeError, ValueError, AttributeError, AssertionError) as exc:
+                print(f"  Kokoro unavailable ({type(exc).__name__}); using {voice}", flush=True)
+    if recordings is None:
+        recordings = asyncio.run(_short_recordings(script, voice, pitches))
     words, timings = [], []
     cursor = 0
     wav_path = mp3_path.with_suffix(".source.wav")
@@ -355,7 +397,55 @@ def _live_short_narration(script: VideoScript, mp3_path: Path, voice: str) -> Na
         _encode_mp3(wav_path, mp3_path)
     finally:
         wav_path.unlink(missing_ok=True)
-    return Narration(voice, words, timings, "per-beat" if script.storyboard else SHORT_RATE)
+    return Narration(voice, words, timings, SHORT_RATE, pitches if script.is_micro_story else ())
+
+
+def _continuous_short_narration(script: VideoScript, mp3_path: Path, voice: str) -> Narration:
+    lines = [scene.narration for scene in script.scenes]
+    text = " ".join(line if line.endswith((".", "!", "?")) or index == len(lines) - 1 else line + "."
+                    for index, line in enumerate(lines))
+    frame_count = script.storyboard_frames[-1]
+    step = SAMPLE_RATE // FPS
+    lead = 3 * step
+    tail = 12 * step
+    samples = frame_count * step - lead - tail
+    rate = NATURAL_RATE
+    audio, boundaries = asyncio.run(synthesize_edge(text, voice, rate=rate))
+    pcm = _decode_pcm(audio)
+    start, end = _active_audio(pcm)
+    tempo = (end - start) / samples
+    if not .90 <= tempo <= 1.12:
+        rate = f"{max(-25, min(25, round((tempo - 1) * 100))):+d}%"
+        audio, boundaries = asyncio.run(synthesize_edge(text, voice, rate=rate))
+        pcm = _decode_pcm(audio)
+        start, end = _active_audio(pcm)
+
+    def offset(seconds: float) -> float:
+        return (lead + np.clip(seconds * SAMPLE_RATE - start, 0, end - start)
+                * samples / (end - start)) / SAMPLE_RATE
+
+    matched = [[replace(word, start=offset(word.start), end=offset(word.end)) for word in scene]
+               for scene in _align_scenes(lines, boundaries)]
+    cuts = [0, *(round((left[-1].end + right[0].start) * FPS / 2)
+                 for left, right in zip(matched, matched[1:])), frame_count]
+    words, timings = [], []
+    for i, scene in enumerate(matched):
+        first, last = cuts[i:i+2]
+        words.extend(replace(word, start=max(first / FPS, word.start), end=min(last / FPS, word.end))
+                     for word in scene)
+        spoken = min(last * step, round(scene[-1].end * SAMPLE_RATE)) - first * step
+        timings.append(SceneTiming(first, last - first, spoken, (last - first) * step - spoken))
+
+    wav_path = mp3_path.with_suffix(".source.wav")
+    try:
+        fitted = _fit_short_audio(pcm[start:end], samples)
+        with wave.open(str(wav_path), "wb") as output:
+            output.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+            output.writeframes(np.pad(fitted, (lead, tail)).tobytes())
+        _encode_mp3(wav_path, mp3_path)
+    finally:
+        wav_path.unlink(missing_ok=True)
+    return Narration(voice, words, timings, rate)
 
 
 def _mock_timings(script: VideoScript) -> list[WordTiming]:
@@ -420,6 +510,10 @@ def synthesize(script: VideoScript, mp3_path: Path, timestamps_path: Path,
             scenes.append(SceneTiming(cursor, frames, frames * (SAMPLE_RATE // FPS) - breath, breath))
             cursor += frames
         result = Narration("procedural-mock", timings, scenes)
+    elif script.is_micro_story:
+        result = _live_short_narration(script, mp3_path, voice)
+    elif script.storyboard:
+        result = _continuous_short_narration(script, mp3_path, voice)
     elif script.is_retention_short:
         result = _live_short_narration(script, mp3_path, voice)
     else:
@@ -436,8 +530,12 @@ def synthesize(script: VideoScript, mp3_path: Path, timestamps_path: Path,
                "sample_rate": SAMPLE_RATE, "fps": FPS,
                "scenes": [{"id": f"scene_{i:02d}", **asdict(timing)} for i, timing in enumerate(result.scenes)],
                "words": [asdict(x) for x in result.words]}
-    if script.storyboard and not mock:
-        payload["pitch"] = "per-beat"
-        payload["prosody"] = [{"rate": rate, "pitch": pitch} for rate, pitch in _short_prosody(script)]
+    if script.is_micro_story and not mock:
+        payload["delivery"] = "four-beat"
+        payload["pitch"] = None
+        if result.beat_pitches:
+            payload["beat_pitches"] = result.beat_pitches
+    elif script.storyboard and not mock:
+        payload["delivery"] = "continuous"
     timestamps_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return result
